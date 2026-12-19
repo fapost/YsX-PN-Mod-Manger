@@ -122,7 +122,7 @@
 ### 编译全部 DLL（宿主 + 所有插件）
 先关闭游戏，然后执行：
 ```powershell
-powershell -ExecutionPolicy Bypass -File "D:\SteamLibrary\steamapps\common\Ys X Proud Nordics\_cn_work\scripts\build_plugins_and_winmm.ps1"
+powershell -ExecutionPolicy Bypass -File "<GAME_ROOT>\_cn_work\scripts\build_plugins_and_winmm.ps1"
 ```
 
 ### 游戏更新后适配
@@ -132,7 +132,7 @@ powershell -ExecutionPolicy Bypass -File "D:\SteamLibrary\steamapps\common\Ys X 
 
 ### 打包发布（Build + Source）
 ```powershell
-python "D:\SteamLibrary\steamapps\common\Ys X Proud Nordics\_cn_work\scripts\package_release.py"
+python "<GAME_ROOT>\_cn_work\scripts\package_release.py"
 ```
 产物输出至 `_cn_work\release\`：
 - `YsX_PN_CHS_Patch_v1.0.zip`（运行时 `winmm.dll` + `chs_mod/` + 便携监测工具 + `恢复原版.bat`）

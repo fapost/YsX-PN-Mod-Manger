@@ -1,6 +1,15 @@
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$GameDir,
+    [string]$CompileBat = ""
+)
+
 $ErrorActionPreference = "Stop"
-$root = "D:\SteamLibrary\steamapps\common\Ys X Proud Nordics"
-$compileBat = Join-Path $root "_cn_work\build\_compile.bat"
+$root = $GameDir
+if ([string]::IsNullOrWhiteSpace($CompileBat)) {
+    $CompileBat = Join-Path $root "_cn_work\build\_compile.bat"
+}
+$compileBat = $CompileBat
 
 Write-Host "[1/3] Building winmm.dll (host), one_hit_999999\plugin.dll, and dana_karja\plugin.dll..." -ForegroundColor Cyan
 & cmd.exe /c "`"$compileBat`""

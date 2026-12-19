@@ -1,9 +1,18 @@
+import argparse
 import os
 import zipfile
 
-GAME_ROOT = r"D:\SteamLibrary\steamapps\common\Ys X Proud Nordics"
+parser = argparse.ArgumentParser(description="Package YsX PN Mod Manager release ZIP without zh_cn.")
+parser.add_argument("--game-dir", default=os.environ.get("YSX_GAME_DIR", ""), help="Path to Ys X: Proud Nordics root directory")
+parser.add_argument("--out-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "release"), help="Output directory for release ZIP")
+args = parser.parse_args()
+
+if not args.game_dir:
+    raise SystemExit("Please pass --game-dir <path> or set YSX_GAME_DIR.")
+
+GAME_ROOT = os.path.abspath(args.game_dir)
 MOD_ROOT = os.path.join(GAME_ROOT, "YsX PN Mod")
-RELEASE_DIR = os.path.join(GAME_ROOT, "_cn_work", "release")
+RELEASE_DIR = os.path.abspath(args.out_dir)
 OUT_ZIP = os.path.join(RELEASE_DIR, "YsX_PN_Mod_Manager_v1.0.zip")
 
 # Release ZIP excludes zh_cn localization mod and disables optional plugins by default

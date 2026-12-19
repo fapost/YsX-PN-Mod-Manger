@@ -91,19 +91,18 @@ YsX-PN-Mod-Manger/
 - **原版不存在的新系统玩法**：例如跟随宠物、召唤单位等全新实体与 AI 行为插件。
 - **双人游玩 / 联机原型**：将亚特鲁与卡嘉拆分为独立可操控角色，并补齐输入路由、镜头与状态同步层。
 - **更多 `1 MOD = 1 plugin.dll` 功能插件**：如自由视角/拍照模式、帧率与渲染微调、自定义音效/UI 插件等。
-- **工程化与发布流程优化**：将构建脚本中的本机绝对路径参数化，补充 CMake / GitHub Actions 自动构建与 Release 打包。
+- **工程化与发布流程优化**：补充 CMake / GitHub Actions 自动构建与 Release 打包。
 
 ---
 
 ## 编译说明
 
 1. 安装 Visual Studio（MSVC x64 工具链）。
-2. 将 `scripts/build_plugins_and_winmm.ps1` 第 2–3 行中的路径改为你的本地游戏与编译脚本目录。
-3. 关闭游戏后运行：
+2. 关闭游戏后运行（传入你的游戏根目录，脚本不含任何硬编码本地路径）：
    ```powershell
-   powershell -ExecutionPolicy Bypass -File ".\scripts\build_plugins_and_winmm.ps1"
+   powershell -ExecutionPolicy Bypass -File ".\scripts\build_plugins_and_winmm.ps1" -GameDir "<游戏根目录>"
    ```
-   编译产物会部署为 `<游戏根目录>\winmm.dll` 以及 `<游戏根目录>\YsX PN Mod\mods\<id>\plugin.dll`。
+   如需指定自定义编译脚本位置，可额外传入 `-CompileBat "<路径>"`。编译产物会部署为 `<游戏根目录>\winmm.dll` 以及 `<游戏根目录>\YsX PN Mod\mods\<id>\plugin.dll`。
 
 > 详细 Hook 地址、特征码、结构体偏移与已知避坑事项请参见 [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md)。
 

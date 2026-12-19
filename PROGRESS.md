@@ -1,8 +1,8 @@
 # 《伊苏X：诺曼荣光》简体中文汉化 & MOD 管理器 进度文档
 
 > 更新时间：2026-12-19 02:35 (JST)
-> 工作区：`D:\SteamLibrary\steamapps\common\Ys X Proud Nordics\_cn_work\`
-> 运行时目录：`D:\SteamLibrary\steamapps\common\Ys X Proud Nordics\chs_mod\`
+> 工作区：`<GAME_ROOT>\_cn_work\`
+> 运行时目录：`<GAME_ROOT>\chs_mod\`
 
 ## 一、核心约束（Hard Locks）
 - **零覆盖原则**：严禁修改原版 `ysx_pn.exe`、`*.p3a`、`movie*`、`multilanguage\` 或《伊苏8》目录文件。
@@ -74,11 +74,11 @@
 ## 五、常用命令与关键路径
 - 编译部署全部 DLL（需先关闭游戏）：
   ```powershell
-  powershell -ExecutionPolicy Bypass -File "D:\SteamLibrary\steamapps\common\Ys X Proud Nordics\_cn_work\scripts\build_plugins_and_winmm.ps1"
+  powershell -ExecutionPolicy Bypass -File "<GAME_ROOT>\_cn_work\scripts\build_plugins_and_winmm.ps1"
   ```
 - 打包发布（Build + Source）：
   ```powershell
-  python "D:\SteamLibrary\steamapps\common\Ys X Proud Nordics\_cn_work\scripts\package_release.py"
+  python "<GAME_ROOT>\_cn_work\scripts\package_release.py"
   ```
-- 运行日志：`D:\SteamLibrary\steamapps\common\Ys X Proud Nordics\chs_mod\logs\chs_mod.log`
+- 运行日志：`<GAME_ROOT>\chs_mod\logs\chs_mod.log`
 - 逆向记录：`_cn_work\model_inspect\`（`caller_74b21c.txt`、`findnode_detail.txt`、`return_title_scan.txt`、`to_title_detail.txt`、`weapon_attach_scan.txt`、`weapon_offset_ctrl.txt`）
