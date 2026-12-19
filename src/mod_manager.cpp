@@ -1,5 +1,6 @@
 #include "chs_mod_core.h"
 #include "chs_mod_plugin.h"
+#include "overlay_quad.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -178,20 +179,29 @@ bool NotifyPluginToggleLocked(const std::string& mod_id, bool enabled) {
 }
 
 // Overlay geometry in client pixels
-RECT g_btn_rect{0, 0, 0, 0};
+struct UiButton {
+    RECT rect{0, 0, 0, 0};
+    bool hover = false;
+    void Reset() {
+        rect = {0, 0, 0, 0};
+        hover = false;
+    }
+};
+
+enum BtnId {
+    BTN_CLOSE = 0,
+    BTN_OPEN_DIR,
+    BTN_TO_TITLE,
+    BTN_CONFIRM_YES,
+    BTN_CONFIRM_NO,
+    BTN_COUNT
+};
+
+UiButton g_buttons[BTN_COUNT]{};
 RECT g_header_rect{0, 0, 0, 0};
 RECT g_panel_rect{0, 0, 0, 0};
-RECT g_open_dir_rect{0, 0, 0, 0};
-RECT g_to_title_rect{0, 0, 0, 0};
-RECT g_confirm_yes_rect{0, 0, 0, 0};
-RECT g_confirm_no_rect{0, 0, 0, 0};
 std::vector<RECT> g_row_rects;
 int g_hover_row = -1;
-bool g_hover_btn = false;
-bool g_hover_open_dir = false;
-bool g_hover_to_title = false;
-bool g_hover_confirm_yes = false;
-bool g_hover_confirm_no = false;
 bool g_confirm_to_title = false;
 bool g_pos_inited = false;
 int g_panel_x = 0;
@@ -296,23 +306,42 @@ std::string GetExeDir() {
     return g_exe_dir;
 }
 
-std::unordered_map<std::string, bool> LoadModsConfig(const std::string& cfg_path) {
-    std::unordered_map<std::string, bool> cfg;
+bool FileExists(const std::string& path) {
+    DWORD attr = GetFileAttributesA(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
+}
+
+template <typename Fn>
+void ReadKeyValueFile(const std::string& path, Fn&& on_entry) {
     FILE* f = nullptr;
-    if (fopen_s(&f, cfg_path.c_str(), "rb") != 0 || !f) return cfg;
-    char line[512]{};
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return;
+    char line[1024]{};
+    bool first_line = true;
     while (std::fgets(line, sizeof(line), f)) {
-        std::string s = Utf8ToStrTrim(line);
+        std::string s = line;
+        if (first_line) {
+            first_line = false;
+            if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
+                static_cast<unsigned char>(s[1]) == 0xBB && static_cast<unsigned char>(s[2]) == 0xBF) {
+                s = s.substr(3);
+            }
+        }
+        s = Utf8ToStrTrim(s);
         if (s.empty() || s[0] == '#' || s[0] == ';') continue;
         size_t eq = s.find('=');
         if (eq == std::string::npos) continue;
         std::string k = Utf8ToStrTrim(s.substr(0, eq));
         std::string v = Utf8ToStrTrim(s.substr(eq + 1));
-        if (!k.empty()) {
-            cfg[k] = (v == "1" || v == "true" || v == "on" || v == "yes");
-        }
+        if (!k.empty()) on_entry(k, v);
     }
     std::fclose(f);
+}
+
+std::unordered_map<std::string, bool> LoadModsConfig(const std::string& cfg_path) {
+    std::unordered_map<std::string, bool> cfg;
+    ReadKeyValueFile(cfg_path, [&](const std::string& k, const std::string& v) {
+        cfg[k] = (v == "1" || v == "true" || v == "on" || v == "yes");
+    });
     return cfg;
 }
 
@@ -334,28 +363,13 @@ void SaveModsConfigLocked() {
 }
 
 void ReadModIni(const std::string& ini_path, ModEntry& e) {
-    FILE* f = nullptr;
-    if (fopen_s(&f, ini_path.c_str(), "rb") != 0 || !f) return;
-    char line[1024]{};
-    while (std::fgets(line, sizeof(line), f)) {
-        std::string s = Utf8ToStrTrim(line);
-        // Strip UTF-8 BOM if present
-        if (s.size() >= 3 && static_cast<unsigned char>(s[0]) == 0xEF &&
-            static_cast<unsigned char>(s[1]) == 0xBB && static_cast<unsigned char>(s[2]) == 0xBF) {
-            s = s.substr(3);
-        }
-        if (s.empty() || s[0] == '#' || s[0] == ';') continue;
-        size_t eq = s.find('=');
-        if (eq == std::string::npos) continue;
-        std::string k = Utf8ToStrTrim(s.substr(0, eq));
-        std::string v = Utf8ToStrTrim(s.substr(eq + 1));
+    ReadKeyValueFile(ini_path, [&](const std::string& k, const std::string& v) {
         if (_stricmp(k.c_str(), "name") == 0 && !v.empty()) {
             e.display_name = Utf8ToWide(v);
         } else if (_stricmp(k.c_str(), "desc") == 0 && !v.empty()) {
             e.desc = Utf8ToWide(v);
         }
-    }
-    std::fclose(f);
+    });
 }
 
 void ScanModsLocked() {
@@ -403,17 +417,9 @@ HWND g_hwnd = nullptr;
 WNDPROC g_orig_WndProc = nullptr;
 ID3D11Device* g_dev = nullptr;
 ID3D11DeviceContext* g_ctx = nullptr;
-ID3D11RenderTargetView* g_rtv = nullptr;
 ID3D11Texture2D* g_tex = nullptr;
 ID3D11ShaderResourceView* g_srv = nullptr;
-ID3D11VertexShader* g_vs = nullptr;
-ID3D11PixelShader* g_ps = nullptr;
-ID3D11SamplerState* g_samp = nullptr;
-ID3D11BlendState* g_blend = nullptr;
-ID3D11RasterizerState* g_rast = nullptr;
-ID3D11DepthStencilState* g_ds = nullptr;
-ID3D11Buffer* g_vb = nullptr;
-ID3D11InputLayout* g_il = nullptr;
+ysx_overlay::QuadPipeline g_quad{};
 
 int g_tex_w = 0;
 int g_tex_h = 0;
@@ -423,26 +429,6 @@ void* g_bmp_bits = nullptr;
 HFONT g_font_title = nullptr;
 HFONT g_font_body = nullptr;
 HFONT g_font_small = nullptr;
-
-struct OverlayVert {
-    float x, y, u, v;
-};
-
-const char* kOverlayHLSL = R"(
-struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; };
-struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
-PSIn VSMain(VSIn i) {
-    PSIn o;
-    o.pos = float4(i.pos, 0.0, 1.0);
-    o.uv = i.uv;
-    return o;
-}
-Texture2D tex0 : register(t0);
-SamplerState samp0 : register(s0);
-float4 PSMain(PSIn i) : SV_TARGET {
-    return tex0.Sample(samp0, i.uv);
-}
-)";
 
 bool EnsureD3DResources(IDXGISwapChain* sc) {
     if (!g_dev) {
@@ -455,58 +441,10 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
         g_hwnd = sd.OutputWindow;
     }
 
-    if (!g_vs) {
-        ID3DBlob* vsb = nullptr;
-        ID3DBlob* psb = nullptr;
-        if (FAILED(D3DCompile(kOverlayHLSL, std::strlen(kOverlayHLSL), nullptr, nullptr, nullptr,
-                              "VSMain", "vs_4_0", 0, 0, &vsb, nullptr))) return false;
-        if (FAILED(D3DCompile(kOverlayHLSL, std::strlen(kOverlayHLSL), nullptr, nullptr, nullptr,
-                              "PSMain", "ps_4_0", 0, 0, &psb, nullptr))) {
-            vsb->Release();
+    if (!g_quad.vs) {
+        if (!g_quad.Init(g_dev, D3D11_FILTER_MIN_MAG_MIP_POINT, D3D11_BLEND_SRC_ALPHA)) {
             return false;
         }
-        g_dev->CreateVertexShader(vsb->GetBufferPointer(), vsb->GetBufferSize(), nullptr, &g_vs);
-        g_dev->CreatePixelShader(psb->GetBufferPointer(), psb->GetBufferSize(), nullptr, &g_ps);
-        D3D11_INPUT_ELEMENT_DESC desc[] = {
-            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        };
-        g_dev->CreateInputLayout(desc, 2, vsb->GetBufferPointer(), vsb->GetBufferSize(), &g_il);
-        vsb->Release();
-        psb->Release();
-
-        D3D11_SAMPLER_DESC sd{};
-        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
-        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        g_dev->CreateSamplerState(&sd, &g_samp);
-
-        D3D11_BLEND_DESC bd{};
-        bd.RenderTarget[0].BlendEnable = TRUE;
-        bd.RenderTarget[0].SrcBlend = D3D11_BLEND_SRC_ALPHA;
-        bd.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-        bd.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-        bd.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-        bd.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-        bd.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        bd.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        g_dev->CreateBlendState(&bd, &g_blend);
-
-        D3D11_RASTERIZER_DESC rd{};
-        rd.FillMode = D3D11_FILL_SOLID;
-        rd.CullMode = D3D11_CULL_NONE;
-        rd.DepthClipEnable = TRUE;
-        g_dev->CreateRasterizerState(&rd, &g_rast);
-
-        D3D11_DEPTH_STENCIL_DESC dsd{};
-        dsd.DepthEnable = FALSE;
-        g_dev->CreateDepthStencilState(&dsd, &g_ds);
-
-        D3D11_BUFFER_DESC vbd{};
-        vbd.ByteWidth = sizeof(OverlayVert) * 6;
-        vbd.Usage = D3D11_USAGE_DYNAMIC;
-        vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        vbd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        g_dev->CreateBuffer(&vbd, nullptr, &g_vb);
 
         g_font_title = CreateFontW(-19, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
                                    DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -541,18 +479,7 @@ void EnsureCanvas(int w, int h) {
     g_mem_bmp = CreateDIBSection(g_mem_dc, &bi, DIB_RGB_COLORS, &g_bmp_bits, nullptr, 0);
     SelectObject(g_mem_dc, g_mem_bmp);
 
-    D3D11_TEXTURE2D_DESC td{};
-    td.Width = static_cast<UINT>(w);
-    td.Height = static_cast<UINT>(h);
-    td.MipLevels = 1;
-    td.ArraySize = 1;
-    td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-    td.SampleDesc.Count = 1;
-    td.Usage = D3D11_USAGE_DYNAMIC;
-    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-    g_dev->CreateTexture2D(&td, nullptr, &g_tex);
-    g_dev->CreateShaderResourceView(g_tex, nullptr, &g_srv);
+    ysx_overlay::CreateDynamicBgraTexture(g_dev, w, h, &g_tex, &g_srv);
     g_overlay_dirty.store(true);
 }
 
@@ -679,10 +606,21 @@ void PaintOverlay(int client_w, int client_h) {
     const int anchor_y = g_panel_y;
 
     g_row_rects.clear();
-    g_open_dir_rect = {0, 0, 0, 0};
-    g_btn_rect = {0, 0, 0, 0};
+    for (auto& b : g_buttons) b.rect = {0, 0, 0, 0};
     g_header_rect = {0, 0, 0, 0};
     g_panel_rect = {anchor_x, anchor_y, anchor_x + panel_w, anchor_y + panel_h};
+
+    auto draw_button = [&](BtnId id, int bx, int by, int bw, int bh,
+                           const wchar_t* label, uint32_t bg, uint32_t border,
+                           COLORREF text_col, bool interactive = true) {
+        FillRectAlpha(bx, by, bw, bh, bg);
+        DrawBorderAlpha(bx, by, bw, bh, border, 1);
+        DrawTextBox(label, {bx, by, bx + bw, by + bh}, g_font_small,
+                    text_col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        g_buttons[id].rect = interactive
+            ? RECT{anchor_x + bx, anchor_y + by, anchor_x + bx + bw, anchor_y + by + bh}
+            : RECT{0, 0, 0, 0};
+    };
 
     if (open) {
         const int py = 0;
@@ -704,13 +642,10 @@ void PaintOverlay(int client_w, int client_h) {
                     RGB(170, 200, 235), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
 
         // Close button inside header strip
-        const int cb_x = panel_w - 88, cb_y = py + 10, cb_w = 76, cb_h = 26;
-        FillRectAlpha(cb_x, cb_y, cb_w, cb_h, g_hover_btn ? 0xFF3A4E6E : 0xFF22324A);
-        DrawBorderAlpha(cb_x, cb_y, cb_w, cb_h, g_hover_btn ? 0xFFFFD86B : 0xFF567399, 1);
-        DrawTextBox(L"关闭 [F8]", {cb_x, cb_y, cb_x + cb_w, cb_y + cb_h}, g_font_small,
-                    g_hover_btn ? RGB(255, 224, 128) : RGB(220, 235, 255),
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        g_btn_rect = {anchor_x + cb_x, anchor_y + cb_y, anchor_x + cb_x + cb_w, anchor_y + cb_y + cb_h};
+        const bool hc = g_buttons[BTN_CLOSE].hover;
+        draw_button(BTN_CLOSE, panel_w - 88, py + 10, 76, 26, L"关闭 [F8]",
+                    hc ? 0xFF3A4E6E : 0xFF22324A, hc ? 0xFFFFD86B : 0xFF567399,
+                    hc ? RGB(255, 224, 128) : RGB(220, 235, 255));
 
         int ry = py + 52;
         if (mods_copy.empty()) {
@@ -759,19 +694,14 @@ void PaintOverlay(int client_w, int client_h) {
         if (g_confirm_to_title) {
             DrawTextBox(L"确定强制返回标题？（未保存进度将丢失）", {16, fy + 6, panel_w - 16, fy + 28},
                         g_font_small, RGB(255, 168, 120));
-            const int yes_x = 16, yes_y = fy + 32, yes_w = 136, yes_h = 26;
-            FillRectAlpha(yes_x, yes_y, yes_w, yes_h, g_hover_confirm_yes ? 0xFF8C2D2D : 0xFF632020);
-            DrawBorderAlpha(yes_x, yes_y, yes_w, yes_h, g_hover_confirm_yes ? 0xFFFFB070 : 0xFFC75B5B, 1);
-            DrawTextBox(L"确认返回标题", {yes_x, yes_y, yes_x + yes_w, yes_y + yes_h}, g_font_small,
-                        RGB(255, 235, 225), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            g_confirm_yes_rect = {anchor_x + yes_x, anchor_y + yes_y, anchor_x + yes_x + yes_w, anchor_y + yes_y + yes_h};
-
-            const int no_x = yes_x + yes_w + 12, no_y = fy + 32, no_w = 96, no_h = 26;
-            FillRectAlpha(no_x, no_y, no_w, no_h, g_hover_confirm_no ? 0xFF2B4163 : 0xFF1A2840);
-            DrawBorderAlpha(no_x, no_y, no_w, no_h, g_hover_confirm_no ? 0xFFFFD86B : 0xFF567399, 1);
-            DrawTextBox(L"取消", {no_x, no_y, no_x + no_w, no_y + no_h}, g_font_small,
-                        RGB(220, 235, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            g_confirm_no_rect = {anchor_x + no_x, anchor_y + no_y, anchor_x + no_x + no_w, anchor_y + no_y + no_h};
+            const bool hy = g_buttons[BTN_CONFIRM_YES].hover;
+            const bool hn = g_buttons[BTN_CONFIRM_NO].hover;
+            draw_button(BTN_CONFIRM_YES, 16, fy + 32, 136, 26, L"确认返回标题",
+                        hy ? 0xFF8C2D2D : 0xFF632020, hy ? 0xFFFFB070 : 0xFFC75B5B,
+                        RGB(255, 235, 225));
+            draw_button(BTN_CONFIRM_NO, 16 + 136 + 12, fy + 32, 96, 26, L"取消",
+                        hn ? 0xFF2B4163 : 0xFF1A2840, hn ? 0xFFFFD86B : 0xFF567399,
+                        RGB(220, 235, 255));
         } else {
             const wchar_t* note = g_needs_restart_note.load()
                 ? L"已保存设置！部分资源 Mod 需重启游戏生效。"
@@ -779,44 +709,26 @@ void PaintOverlay(int client_w, int client_h) {
             DrawTextBox(note, {16, fy + 6, panel_w - 16, fy + 28}, g_font_small,
                         g_needs_restart_note.load() ? RGB(255, 212, 102) : RGB(155, 175, 200));
 
-            // "打开 mods 目录" button
-            int od_x = 16, od_y = fy + 32, od_w = 136, od_h = 26;
-            FillRectAlpha(od_x, od_y, od_w, od_h, g_hover_open_dir ? 0xFF2B4163 : 0xFF1A2840);
-            DrawBorderAlpha(od_x, od_y, od_w, od_h, g_hover_open_dir ? 0xFFFFD86B : 0xFF567399, 1);
-            DrawTextBox(L"打开 mods 目录", {od_x, od_y, od_x + od_w, od_y + od_h}, g_font_small,
-                        RGB(220, 235, 255), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            g_open_dir_rect = {anchor_x + od_x, anchor_y + od_y, anchor_x + od_x + od_w, anchor_y + od_y + od_h};
+            const bool ho = g_buttons[BTN_OPEN_DIR].hover;
+            draw_button(BTN_OPEN_DIR, 16, fy + 32, 136, 26, L"打开 mods 目录",
+                        ho ? 0xFF2B4163 : 0xFF1A2840, ho ? 0xFFFFD86B : 0xFF567399,
+                        RGB(220, 235, 255));
 
-            // "回标题界面" button (two-step confirm)
             const bool title_ready = g_ret_title_ready.load();
-            int tt_w = 128, tt_h = 26, tt_x = panel_w - 16 - tt_w, tt_y = fy + 32;
-            uint32_t tt_bg = !title_ready ? 0xFF1A1F28 : (g_hover_to_title ? 0xFF5C2828 : 0xFF3A1E24);
-            uint32_t tt_bd = !title_ready ? 0xFF3A4454 : (g_hover_to_title ? 0xFFFFB070 : 0xFF9E4B4B);
-            FillRectAlpha(tt_x, tt_y, tt_w, tt_h, tt_bg);
-            DrawBorderAlpha(tt_x, tt_y, tt_w, tt_h, tt_bd, 1);
-            DrawTextBox(title_ready ? L"回标题界面" : L"回标题（未就绪）",
-                        {tt_x, tt_y, tt_x + tt_w, tt_y + tt_h}, g_font_small,
+            const bool ht = g_buttons[BTN_TO_TITLE].hover;
+            draw_button(BTN_TO_TITLE, panel_w - 16 - 128, fy + 32, 128, 26,
+                        title_ready ? L"回标题界面" : L"回标题（未就绪）",
+                        !title_ready ? 0xFF1A1F28 : (ht ? 0xFF5C2828 : 0xFF3A1E24),
+                        !title_ready ? 0xFF3A4454 : (ht ? 0xFFFFB070 : 0xFF9E4B4B),
                         title_ready ? RGB(255, 210, 200) : RGB(120, 130, 145),
-                        DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-            g_to_title_rect = title_ready
-                ? RECT{anchor_x + tt_x, anchor_y + tt_y, anchor_x + tt_x + tt_w, anchor_y + tt_y + tt_h}
-                : RECT{0, 0, 0, 0};
+                        title_ready);
         }
 
         // Ensure readable alpha across solid panel (preserve GDI text alpha)
         ForceRegionOpaqueText(0, py, panel_w, panel_h, 0xE6);
     }
 
-    D3D11_MAPPED_SUBRESOURCE ms{};
-    if (SUCCEEDED(g_ctx->Map(g_tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-        const auto* src = static_cast<const uint8_t*>(g_bmp_bits);
-        auto* dst = static_cast<uint8_t*>(ms.pData);
-        const UINT row_bytes = static_cast<UINT>(canvas_w) * 4;
-        for (int y = 0; y < canvas_h; ++y) {
-            std::memcpy(dst + y * ms.RowPitch, src + y * row_bytes, row_bytes);
-        }
-        g_ctx->Unmap(g_tex, 0);
-    }
+    ysx_overlay::UploadBgraTexture(g_ctx, g_tex, g_bmp_bits, canvas_w, canvas_h);
     g_overlay_dirty.store(false);
 }
 
@@ -932,19 +844,10 @@ void SetPanelOpen(bool open) {
             ReleaseCapture();
         }
         g_confirm_to_title = false;
-        g_hover_btn = false;
-        g_hover_open_dir = false;
-        g_hover_to_title = false;
-        g_hover_confirm_yes = false;
-        g_hover_confirm_no = false;
+        for (auto& b : g_buttons) b.Reset();
         g_hover_row = -1;
-        g_btn_rect = {0, 0, 0, 0};
         g_header_rect = {0, 0, 0, 0};
         g_panel_rect = {0, 0, 0, 0};
-        g_open_dir_rect = {0, 0, 0, 0};
-        g_to_title_rect = {0, 0, 0, 0};
-        g_confirm_yes_rect = {0, 0, 0, 0};
-        g_confirm_no_rect = {0, 0, 0, 0};
         g_row_rects.clear();
         while (g_cursor_show_delta > 0) {
             ShowCursor(FALSE);
@@ -989,52 +892,59 @@ LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 g_overlay_dirty.store(true);
                 return 0;
             }
-            bool hb = PtInRectSimple(g_btn_rect, x, y);
-            bool ho = !g_confirm_to_title && PtInRectSimple(g_open_dir_rect, x, y);
-            bool ht = !g_confirm_to_title && PtInRectSimple(g_to_title_rect, x, y);
-            bool hy = g_confirm_to_title && PtInRectSimple(g_confirm_yes_rect, x, y);
-            bool hn = g_confirm_to_title && PtInRectSimple(g_confirm_no_rect, x, y);
+            bool changed = false;
+            const bool active[BTN_COUNT] = {
+                true,
+                !g_confirm_to_title,
+                !g_confirm_to_title,
+                g_confirm_to_title,
+                g_confirm_to_title,
+            };
+            for (int i = 0; i < BTN_COUNT; ++i) {
+                const bool h = active[i] && PtInRectSimple(g_buttons[i].rect, x, y);
+                if (h != g_buttons[i].hover) {
+                    g_buttons[i].hover = h;
+                    changed = true;
+                }
+            }
             int hr = -1;
             for (size_t i = 0; i < g_row_rects.size(); ++i) {
                 if (PtInRectSimple(g_row_rects[i], x, y)) { hr = static_cast<int>(i); break; }
             }
-            if (hb != g_hover_btn || ho != g_hover_open_dir || ht != g_hover_to_title ||
-                hy != g_hover_confirm_yes || hn != g_hover_confirm_no || hr != g_hover_row) {
-                g_hover_btn = hb;
-                g_hover_open_dir = ho;
-                g_hover_to_title = ht;
-                g_hover_confirm_yes = hy;
-                g_hover_confirm_no = hn;
+            if (hr != g_hover_row) {
                 g_hover_row = hr;
+                changed = true;
+            }
+            if (changed) {
                 g_overlay_dirty.store(true);
             }
         } else if (msg == WM_LBUTTONDOWN) {
             int x = static_cast<short>(LOWORD(lParam));
             int y = static_cast<short>(HIWORD(lParam));
-            if (PtInRectSimple(g_btn_rect, x, y)) {
+            if (PtInRectSimple(g_buttons[BTN_CLOSE].rect, x, y)) {
                 SetPanelOpen(false);
                 return 0;
             }
             if (g_confirm_to_title) {
-                if (PtInRectSimple(g_confirm_yes_rect, x, y)) {
+                if (PtInRectSimple(g_buttons[BTN_CONFIRM_YES].rect, x, y)) {
                     g_confirm_to_title = false;
                     SetPanelOpen(false);
                     g_pending_return_to_title.store(true);
                     LogInfo("MODMGR", "RET_TITLE_REQ", "User confirmed force return to title.");
                     return 0;
                 }
-                if (PtInRectSimple(g_confirm_no_rect, x, y)) {
+                if (PtInRectSimple(g_buttons[BTN_CONFIRM_NO].rect, x, y)) {
                     g_confirm_to_title = false;
                     g_overlay_dirty.store(true);
                     return 0;
                 }
             } else {
-                if (PtInRectSimple(g_open_dir_rect, x, y)) {
+                if (PtInRectSimple(g_buttons[BTN_OPEN_DIR].rect, x, y)) {
                     std::string p = GetExeDir() + "YsX PN Mod\\mods";
                     ShellExecuteA(nullptr, "open", p.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     return 0;
                 }
-                if (PtInRectSimple(g_to_title_rect, x, y)) {
+                if (PtInRectSimple(g_buttons[BTN_TO_TITLE].rect, x, y)) {
                     g_confirm_to_title = true;
                     g_overlay_dirty.store(true);
                     return 0;
@@ -1115,38 +1025,8 @@ void DrawOverlayOnBackBuffer(ID3D11Texture2D* back, int cw, int ch) {
     const float x1_px = x0_px + static_cast<float>(g_tex_w);
     const float y1_px = y0_px + static_cast<float>(g_tex_h);
 
-    const float l = (x0_px / cw) * 2.0f - 1.0f;
-    const float r = (x1_px / cw) * 2.0f - 1.0f;
-    const float t = 1.0f - (y0_px / ch) * 2.0f;
-    const float b = 1.0f - (y1_px / ch) * 2.0f;
-
-    OverlayVert verts[6] = {
-        {l, t, 0.0f, 0.0f}, {r, t, 1.0f, 0.0f}, {r, b, 1.0f, 1.0f},
-        {l, t, 0.0f, 0.0f}, {r, b, 1.0f, 1.0f}, {l, b, 0.0f, 1.0f},
-    };
-    D3D11_MAPPED_SUBRESOURCE vms{};
-    if (SUCCEEDED(g_ctx->Map(g_vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &vms))) {
-        std::memcpy(vms.pData, verts, sizeof(verts));
-        g_ctx->Unmap(g_vb, 0);
-    }
-
-    D3D11_VIEWPORT vp{0, 0, static_cast<float>(cw), static_cast<float>(ch), 0.0f, 1.0f};
-    g_ctx->RSSetViewports(1, &vp);
-    g_ctx->OMSetRenderTargets(1, &rtv, nullptr);
-    float blend_factor[4] = {0, 0, 0, 0};
-    g_ctx->OMSetBlendState(g_blend, blend_factor, 0xFFFFFFFF);
-    g_ctx->OMSetDepthStencilState(g_ds, 0);
-    g_ctx->RSSetState(g_rast);
-    UINT stride = sizeof(OverlayVert), offset = 0;
-    g_ctx->IASetInputLayout(g_il);
-    g_ctx->IASetVertexBuffers(0, 1, &g_vb, &stride, &offset);
-    g_ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    g_ctx->VSSetShader(g_vs, nullptr, 0);
-    g_ctx->PSSetShader(g_ps, nullptr, 0);
-    g_ctx->PSSetShaderResources(0, 1, &g_srv);
-    g_ctx->PSSetSamplers(0, 1, &g_samp);
-    g_ctx->Draw(6, 0);
-
+    g_quad.UpdateRectPixels(g_ctx, x0_px, y0_px, x1_px, y1_px, cw, ch);
+    g_quad.Draw(g_ctx, rtv, g_srv, cw, ch);
     rtv->Release();
 }
 
@@ -1186,85 +1066,78 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
 
         // True pause loop: hold the game main/render thread inside Present while pumping
         // Windows messages and re-presenting the frozen game frame with the F8 overlay on top.
-        ID3D11RenderTargetView* old_rtv = nullptr;
-        ID3D11DepthStencilView* old_dsv = nullptr;
-        g_ctx->OMGetRenderTargets(1, &old_rtv, &old_dsv);
-        D3D11_VIEWPORT old_vp{};
-        UINT num_vp = 1;
-        g_ctx->RSGetViewports(&num_vp, &old_vp);
-
-        ID3D11Texture2D* frozen_back = nullptr;
-        D3D11_TEXTURE2D_DESC frozen_desc{};
-        {
-            ID3D11Texture2D* snap = nullptr;
-            if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&snap))) && snap) {
-                snap->GetDesc(&frozen_desc);
-                D3D11_TEXTURE2D_DESC td = frozen_desc;
-                td.Usage = D3D11_USAGE_DEFAULT;
-                td.BindFlags = 0;
-                td.CPUAccessFlags = 0;
-                td.MiscFlags = 0;
-                if (SUCCEEDED(g_dev->CreateTexture2D(&td, nullptr, &frozen_back)) && frozen_back) {
-                    g_ctx->CopyResource(frozen_back, snap);
-                }
-                snap->Release();
-            }
-        }
-
         HRESULT last_hr = S_OK;
         bool quit_seen = false;
         int quit_code = 0;
-        LogInfo("MODMGR", "PAUSE_ENTER", "Entered F8 frozen-frame pause loop.");
+        {
+            ysx_overlay::D3D11StateGuard state_guard(g_ctx);
 
-        while (g_panel_open.load()) {
-            MSG msg{};
-            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-                if (msg.message == WM_QUIT) {
-                    quit_seen = true;
-                    quit_code = static_cast<int>(msg.wParam);
-                    SetPanelOpen(false);
-                    break;
-                }
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
-            if (!g_panel_open.load()) break;
-
-            RECT rc{};
-            GetClientRect(g_hwnd, &rc);
-            const int cw = rc.right - rc.left;
-            const int ch = rc.bottom - rc.top;
-            if (cw <= 100 || ch <= 100) {
-                Sleep(16);
-                continue;
-            }
-
-            if (g_overlay_dirty.load() || !g_tex) {
-                PaintOverlay(cw, ch);
-            }
-
-            ID3D11Texture2D* back = nullptr;
-            if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) && back) {
-                if (frozen_back) {
-                    D3D11_TEXTURE2D_DESC bd{};
-                    back->GetDesc(&bd);
-                    if (bd.Width == frozen_desc.Width && bd.Height == frozen_desc.Height && bd.Format == frozen_desc.Format) {
-                        g_ctx->CopyResource(back, frozen_back);
+            ID3D11Texture2D* frozen_back = nullptr;
+            D3D11_TEXTURE2D_DESC frozen_desc{};
+            {
+                ID3D11Texture2D* snap = nullptr;
+                if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&snap))) && snap) {
+                    snap->GetDesc(&frozen_desc);
+                    D3D11_TEXTURE2D_DESC td = frozen_desc;
+                    td.Usage = D3D11_USAGE_DEFAULT;
+                    td.BindFlags = 0;
+                    td.CPUAccessFlags = 0;
+                    td.MiscFlags = 0;
+                    if (SUCCEEDED(g_dev->CreateTexture2D(&td, nullptr, &frozen_back)) && frozen_back) {
+                        g_ctx->CopyResource(frozen_back, snap);
                     }
+                    snap->Release();
                 }
-                DrawOverlayOnBackBuffer(back, cw, ch);
-                back->Release();
             }
 
-            last_hr = g_orig_Present(sc, 1, flags);
-            g_qpc_calls_this_frame.store(0, std::memory_order_relaxed);
-        }
+            LogInfo("MODMGR", "PAUSE_ENTER", "Entered F8 frozen-frame pause loop.");
 
-        if (frozen_back) frozen_back->Release();
-        g_ctx->OMSetRenderTargets(1, &old_rtv, old_dsv);
-        if (num_vp > 0) g_ctx->RSSetViewports(1, &old_vp);
-        if (old_rtv) old_rtv->Release();
-        if (old_dsv) old_dsv->Release();
+            while (g_panel_open.load()) {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    if (msg.message == WM_QUIT) {
+                        quit_seen = true;
+                        quit_code = static_cast<int>(msg.wParam);
+                        SetPanelOpen(false);
+                        break;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if (!g_panel_open.load()) break;
+
+                RECT rc{};
+                GetClientRect(g_hwnd, &rc);
+                const int cw = rc.right - rc.left;
+                const int ch = rc.bottom - rc.top;
+                if (cw <= 100 || ch <= 100) {
+                    Sleep(16);
+                    continue;
+                }
+
+                if (g_overlay_dirty.load() || !g_tex) {
+                    PaintOverlay(cw, ch);
+                }
+
+                ID3D11Texture2D* back = nullptr;
+                if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) && back) {
+                    if (frozen_back) {
+                        D3D11_TEXTURE2D_DESC bd{};
+                        back->GetDesc(&bd);
+                        if (bd.Width == frozen_desc.Width && bd.Height == frozen_desc.Height && bd.Format == frozen_desc.Format) {
+                            g_ctx->CopyResource(back, frozen_back);
+                        }
+                    }
+                    DrawOverlayOnBackBuffer(back, cw, ch);
+                    back->Release();
+                }
+
+                last_hr = g_orig_Present(sc, 1, flags);
+                g_qpc_calls_this_frame.store(0, std::memory_order_relaxed);
+            }
+
+            if (frozen_back) frozen_back->Release();
+        }
 
         LogInfo("MODMGR", "PAUSE_EXIT", "Exited F8 frozen-frame pause loop.");
         if (quit_seen) {
@@ -1380,30 +1253,19 @@ bool ResolveChsAssetPath(const char* exe_dir, const char* rel_subpath, char* out
         }
     }
 
+    char cand[MAX_PATH]{};
     if (has_zh_mod) {
         if (!zh_enabled) return false;
-        char cand[MAX_PATH]{};
         std::snprintf(cand, sizeof(cand), "%sYsX PN Mod\\mods\\zh_cn\\%s", exe_dir, rel_subpath);
-        DWORD attr = GetFileAttributesA(cand);
-        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if (FileExists(cand)) {
             std::snprintf(out_rel_path, out_cap, "YsX PN Mod\\mods\\zh_cn\\%s", rel_subpath);
             return true;
         }
-        // 兼容迁移期：zh_cn 目录内尚无该文件时回退检查旧路径 chs_mod\<rel_subpath>
-        std::snprintf(cand, sizeof(cand), "%sYsX PN Mod\\%s", exe_dir, rel_subpath);
-        attr = GetFileAttributesA(cand);
-        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-            std::snprintf(out_rel_path, out_cap, "YsX PN Mod\\%s", rel_subpath);
-            return true;
-        }
-        return false;
     }
 
-    // 未抽出 zh_cn MOD 时走旧路径
-    char cand[MAX_PATH]{};
+    // 兼容迁移期：zh_cn 目录内尚无该文件或未抽出 zh_cn MOD 时回退检查旧路径
     std::snprintf(cand, sizeof(cand), "%sYsX PN Mod\\%s", exe_dir, rel_subpath);
-    DWORD attr = GetFileAttributesA(cand);
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+    if (FileExists(cand)) {
         std::snprintf(out_rel_path, out_cap, "YsX PN Mod\\%s", rel_subpath);
         return true;
     }
@@ -1417,8 +1279,7 @@ bool ResolveModOverridePath(const char* exe_dir, const char* norm_rel_path, char
         if (!m.enabled) continue;
         char cand[MAX_PATH]{};
         std::snprintf(cand, sizeof(cand), "%sYsX PN Mod\\mods\\%s\\override\\%s", exe_dir, m.id.c_str(), norm_rel_path);
-        DWORD attr = GetFileAttributesA(cand);
-        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        if (FileExists(cand)) {
             std::snprintf(out_rel_path, out_cap, "YsX PN Mod\\mods\\%s\\override\\%s", m.id.c_str(), norm_rel_path);
             return true;
         }

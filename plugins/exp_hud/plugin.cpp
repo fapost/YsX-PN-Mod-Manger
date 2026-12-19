@@ -1,6 +1,9 @@
-#include "chs_mod_plugin.h"
-
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
+#include "chs_mod_plugin.h"
+#include "overlay_quad.h"
+
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -403,204 +406,10 @@ void RemoveHook() {
     g_hook_installed = false;
 }
 
-// ---------- Temporary debug hook: AddExp (RVA 0x00330C30) ----------
-constexpr uintptr_t RVA_ADD_EXP = 0x00330C30;
-// Exact 18-byte prologue at 0x00330C30:
-//   48 8B C4              mov rax, rsp
-//   55                    push rbp
-//   53                    push rbx
-//   41 54                 push r12
-//   48 8D 68 C8           lea rbp, [rax-0x38]
-//   48 81 EC 20 01 00 00  sub rsp, 0x120
-constexpr uint8_t kAddExpPrologue[18] = {
-    0x48, 0x8B, 0xC4,
-    0x55,
-    0x53,
-    0x41, 0x54,
-    0x48, 0x8D, 0x68, 0xC8,
-    0x48, 0x81, 0xEC, 0x20, 0x01, 0x00, 0x00
-};
-
-uint8_t* g_addexp_target = nullptr;
-uint8_t* g_addexp_tramp = nullptr;
-bool g_addexp_hook_installed = false;
-std::atomic<int> g_addexp_log_count{0};
-
-static bool SafeReadAddExpPlayer(void* exp_mgr, uint32_t* out_char, int32_t* out_lv, float* out_cur) {
-    if (!exp_mgr) return false;
-    __try {
-        const uint8_t* mgr = static_cast<const uint8_t*>(exp_mgr);
-        const uint8_t* st  = *reinterpret_cast<const uint8_t* const*>(mgr + 0x1690);
-        if (!st) return false;
-        *out_char = *reinterpret_cast<const uint32_t*>(st + 0x08);
-        *out_lv   = *reinterpret_cast<const int32_t*>(st + 0x10);
-        *out_cur  = *reinterpret_cast<const float*>(st + 0x3C);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-void OnAddExp(void* exp_mgr, float base_exp, int32_t enemy_lv, uintptr_t ret_addr, uint64_t ignore_flag) {
-    int n = g_addexp_log_count.fetch_add(1, std::memory_order_relaxed);
-    if (n >= 200) return;
-
-    uint32_t char_id = 0;
-    int32_t p_lv = 0;
-    float cur_exp = 0.0f;
-    bool ok = SafeReadAddExpPlayer(exp_mgr, &char_id, &p_lv, &cur_exp);
-    unsigned long long caller_rva = (g_base && ret_addr >= g_base)
-        ? static_cast<unsigned long long>(ret_addr - g_base)
-        : 0ULL;
-
-    char msg[224]{};
-    if (ok) {
-        std::snprintf(msg, sizeof(msg),
-                      "caller=0x%llX char=%u p_lv=%d e_lv=%d diff=%d base=%.2f ign=%u cur=%.1f",
-                      caller_rva, char_id, p_lv, enemy_lv, p_lv - enemy_lv,
-                      base_exp, static_cast<unsigned>(ignore_flag & 1), cur_exp);
-    } else {
-        std::snprintf(msg, sizeof(msg),
-                      "caller=0x%llX p_read=fail e_lv=%d base=%.2f ign=%u",
-                      caller_rva, enemy_lv, base_exp, static_cast<unsigned>(ignore_flag & 1));
-    }
-    LogInfo("ADD_EXP", msg);
-}
-
-bool InstallAddExpHook() {
-    if (!g_base || !g_api) return false;
-    g_addexp_target = reinterpret_cast<uint8_t*>(g_base + RVA_ADD_EXP);
-    if (std::memcmp(g_addexp_target, kAddExpPrologue, sizeof(kAddExpPrologue)) != 0) {
-        LogWarn("ADDEXP_MISMATCH", "AddExp prologue bytes did not match expected 18-byte sequence.");
-        return false;
-    }
-
-    g_addexp_tramp = static_cast<uint8_t*>(g_api->alloc_near_exec(reinterpret_cast<uintptr_t>(g_addexp_target), 256));
-    if (!g_addexp_tramp) {
-        LogWarn("ADDEXP_ALLOC", "Failed to allocate AddExp trampoline memory.");
-        return false;
-    }
-
-    uint8_t* p = g_addexp_tramp;
-    auto emit = [&](std::initializer_list<uint8_t> bytes) {
-        for (uint8_t b : bytes) *p++ = b;
-    };
-    auto emit_u64 = [&](uint64_t v) {
-        std::memcpy(p, &v, 8);
-        p += 8;
-    };
-
-    // Entry: RSP % 16 == 8. Push 6 volatile regs (0x30 bytes) -> RSP % 16 == 8.
-    emit({0x51});             // push rcx
-    emit({0x52});             // push rdx
-    emit({0x41, 0x50});       // push r8
-    emit({0x41, 0x51});       // push r9
-    emit({0x41, 0x52});       // push r10
-    emit({0x41, 0x53});       // push r11
-
-    // Sub 0x98 -> RSP % 16 == 0!
-    // [rsp+0x00..0x1F]: shadow space
-    // [rsp+0x20]:       5th arg (ignore_flag)
-    // [rsp+0x30..0x8F]: saved xmm0..xmm5
-    // [rsp+0xC8]:       return address (0x98 + 0x30)
-    emit({0x48, 0x81, 0xEC, 0x98, 0x00, 0x00, 0x00});
-    emit({0x0F, 0x11, 0x44, 0x24, 0x30}); // movups [rsp+0x30], xmm0
-    emit({0x0F, 0x11, 0x4C, 0x24, 0x40}); // movups [rsp+0x40], xmm1
-    emit({0x0F, 0x11, 0x54, 0x24, 0x50}); // movups [rsp+0x50], xmm2
-    emit({0x0F, 0x11, 0x5C, 0x24, 0x60}); // movups [rsp+0x60], xmm3
-    emit({0x0F, 0x11, 0x64, 0x24, 0x70}); // movups [rsp+0x70], xmm4
-    emit({0x0F, 0x11, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00}); // movups [rsp+0x80], xmm5
-
-    emit({0x45, 0x0F, 0xB6, 0xD1});                         // movzx r10d, r9b
-    emit({0x4C, 0x89, 0x54, 0x24, 0x20});                   // mov [rsp+0x20], r10
-    emit({0x4C, 0x8B, 0x8C, 0x24, 0xC8, 0x00, 0x00, 0x00}); // mov r9, [rsp+0xC8]
-    emit({0x48, 0xB8}); emit_u64(reinterpret_cast<uint64_t>(&OnAddExp));
-    emit({0xFF, 0xD0});                                     // call OnAddExp
-
-    emit({0x0F, 0x10, 0x44, 0x24, 0x30});
-    emit({0x0F, 0x10, 0x4C, 0x24, 0x40});
-    emit({0x0F, 0x10, 0x54, 0x24, 0x50});
-    emit({0x0F, 0x10, 0x5C, 0x24, 0x60});
-    emit({0x0F, 0x10, 0x64, 0x24, 0x70});
-    emit({0x0F, 0x10, 0xAC, 0x24, 0x80, 0x00, 0x00, 0x00});
-    emit({0x48, 0x81, 0xC4, 0x98, 0x00, 0x00, 0x00});
-
-    emit({0x41, 0x5B}); // pop r11
-    emit({0x41, 0x5A}); // pop r10
-    emit({0x41, 0x59}); // pop r9
-    emit({0x41, 0x58}); // pop r8
-    emit({0x5A});       // pop rdx
-    emit({0x59});       // pop rcx
-
-    for (uint8_t b : kAddExpPrologue) *p++ = b;
-
-    emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
-    emit_u64(reinterpret_cast<uint64_t>(g_addexp_target + sizeof(kAddExpPrologue)));
-
-    FlushInstructionCache(GetCurrentProcess(), g_addexp_tramp, static_cast<SIZE_T>(p - g_addexp_tramp));
-
-    DWORD old_prot = 0;
-    if (!VirtualProtect(g_addexp_target, sizeof(kAddExpPrologue), PAGE_EXECUTE_READWRITE, &old_prot)) {
-        LogWarn("ADDEXP_VPROT", "VirtualProtect failed on AddExp.");
-        return false;
-    }
-    uint8_t patch[sizeof(kAddExpPrologue)]{};
-    patch[0] = 0xFF; patch[1] = 0x25;
-    // patch[2..5] MUST stay 0x00 for `jmp qword ptr [rip+0]` (do NOT memset with 0x90!)
-    uint64_t dst = reinterpret_cast<uint64_t>(g_addexp_tramp);
-    std::memcpy(patch + 6, &dst, 8);
-    std::memset(patch + 14, 0x90, sizeof(patch) - 14); // pad trailing 4 bytes with NOP
-    std::memcpy(g_addexp_target, patch, sizeof(patch));
-    VirtualProtect(g_addexp_target, sizeof(kAddExpPrologue), old_prot, &old_prot);
-    FlushInstructionCache(GetCurrentProcess(), g_addexp_target, sizeof(patch));
-
-    g_addexp_hook_installed = true;
-    LogInfo("ADDEXP_HOOK_OK", "Hooked AddExp (0x00330C30) for temporary EXP logging.");
-    return true;
-}
-
-void RemoveAddExpHook() {
-    if (!g_addexp_hook_installed || !g_addexp_target) return;
-    DWORD old_prot = 0;
-    if (VirtualProtect(g_addexp_target, sizeof(kAddExpPrologue), PAGE_EXECUTE_READWRITE, &old_prot)) {
-        std::memcpy(g_addexp_target, kAddExpPrologue, sizeof(kAddExpPrologue));
-        VirtualProtect(g_addexp_target, sizeof(kAddExpPrologue), old_prot, &old_prot);
-        FlushInstructionCache(GetCurrentProcess(), g_addexp_target, sizeof(kAddExpPrologue));
-    }
-    g_addexp_hook_installed = false;
-}
-
 // ---------- Lightweight D3D11 + GDI ARGB32 HUD Overlay ----------
-struct Vertex {
-    float x, y, u, v;
-};
-
-constexpr char kOverlayHLSL[] = R"(
-struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; };
-struct PSIn { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
-Texture2D tex0 : register(t0);
-SamplerState samp0 : register(s0);
-PSIn vs_main(VSIn i) {
-    PSIn o;
-    o.pos = float4(i.pos, 0.0, 1.0);
-    o.uv = i.uv;
-    return o;
-}
-float4 ps_main(PSIn i) : SV_TARGET {
-    return tex0.Sample(samp0, i.uv);
-}
-)";
-
 struct RenderRes {
     ID3D11Device* dev = nullptr;
-    ID3D11VertexShader* vs = nullptr;
-    ID3D11PixelShader* ps = nullptr;
-    ID3D11InputLayout* il = nullptr;
-    ID3D11Buffer* vb = nullptr;
-    ID3D11SamplerState* samp = nullptr;
-    ID3D11BlendState* blend = nullptr;
-    ID3D11DepthStencilState* ds = nullptr;
-    ID3D11RasterizerState* rast = nullptr;
+    ysx_overlay::QuadPipeline quad{};
     ID3D11Texture2D* tex = nullptr;
     ID3D11ShaderResourceView* srv = nullptr;
     int tex_w = 0;
@@ -610,19 +419,29 @@ struct RenderRes {
     HBITMAP dib = nullptr;
     HGDIOBJ old_bmp = nullptr;
     uint32_t* bits = nullptr;
+
+    HDC tmp_dc = nullptr;
+    HFONT font_cache[4]{};
+    int font_cache_px[4]{};
+    int font_cache_next = 0;
 };
 RenderRes g_rr;
 
 void ReleaseRenderRes() {
+    if (g_rr.tmp_dc) {
+        DeleteDC(g_rr.tmp_dc);
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (g_rr.font_cache[i]) DeleteObject(g_rr.font_cache[i]);
+    }
     if (g_rr.mem_dc) {
         if (g_rr.old_bmp) SelectObject(g_rr.mem_dc, g_rr.old_bmp);
         if (g_rr.dib) DeleteObject(g_rr.dib);
         DeleteDC(g_rr.mem_dc);
     }
-    auto rel = [](auto*& p) { if (p) { p->Release(); p = nullptr; } };
-    rel(g_rr.srv); rel(g_rr.tex); rel(g_rr.rast); rel(g_rr.ds);
-    rel(g_rr.blend); rel(g_rr.samp); rel(g_rr.vb); rel(g_rr.il);
-    rel(g_rr.ps); rel(g_rr.vs);
+    if (g_rr.srv) { g_rr.srv->Release(); g_rr.srv = nullptr; }
+    if (g_rr.tex) { g_rr.tex->Release(); g_rr.tex = nullptr; }
+    g_rr.quad.Release();
     g_rr = RenderRes{};
 }
 
@@ -630,58 +449,9 @@ bool EnsureRenderRes(ID3D11Device* dev, int w, int h) {
     if (g_rr.dev != dev) {
         ReleaseRenderRes();
         g_rr.dev = dev;
-
-        ID3DBlob* vs_blob = nullptr;
-        ID3DBlob* ps_blob = nullptr;
-        if (FAILED(D3DCompile(kOverlayHLSL, sizeof(kOverlayHLSL) - 1, nullptr, nullptr, nullptr, "vs_main", "vs_4_0", 0, 0, &vs_blob, nullptr)))
-            return false;
-        if (FAILED(D3DCompile(kOverlayHLSL, sizeof(kOverlayHLSL) - 1, nullptr, nullptr, nullptr, "ps_main", "ps_4_0", 0, 0, &ps_blob, nullptr))) {
-            vs_blob->Release();
+        if (!g_rr.quad.Init(dev, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_BLEND_ONE)) {
             return false;
         }
-        dev->CreateVertexShader(vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), nullptr, &g_rr.vs);
-        dev->CreatePixelShader(ps_blob->GetBufferPointer(), ps_blob->GetBufferSize(), nullptr, &g_rr.ps);
-        D3D11_INPUT_ELEMENT_DESC desc[] = {
-            {"POSITION", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 0, D3D11_INPUT_PER_VERTEX_DATA, 0},
-            {"TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT, 0, 8, D3D11_INPUT_PER_VERTEX_DATA, 0},
-        };
-        dev->CreateInputLayout(desc, 2, vs_blob->GetBufferPointer(), vs_blob->GetBufferSize(), &g_rr.il);
-        vs_blob->Release();
-        ps_blob->Release();
-
-        D3D11_BUFFER_DESC bd{};
-        bd.ByteWidth = sizeof(Vertex) * 6;
-        bd.Usage = D3D11_USAGE_DYNAMIC;
-        bd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        dev->CreateBuffer(&bd, nullptr, &g_rr.vb);
-
-        D3D11_SAMPLER_DESC sd{};
-        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
-        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
-        dev->CreateSamplerState(&sd, &g_rr.samp);
-
-        // Straight premultiplied alpha blend
-        D3D11_BLEND_DESC bld{};
-        bld.RenderTarget[0].BlendEnable = TRUE;
-        bld.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
-        bld.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
-        bld.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
-        bld.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
-        bld.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
-        bld.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
-        bld.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
-        dev->CreateBlendState(&bld, &g_rr.blend);
-
-        D3D11_DEPTH_STENCIL_DESC dsd{};
-        dsd.DepthEnable = FALSE;
-        dsd.StencilEnable = FALSE;
-        dev->CreateDepthStencilState(&dsd, &g_rr.ds);
-
-        D3D11_RASTERIZER_DESC rd{};
-        rd.FillMode = D3D11_FILL_SOLID;
-        rd.CullMode = D3D11_CULL_NONE;
-        dev->CreateRasterizerState(&rd, &g_rr.rast);
     }
 
     if (g_rr.tex_w != w || g_rr.tex_h != h) {
@@ -694,18 +464,7 @@ bool EnsureRenderRes(ID3D11Device* dev, int w, int h) {
             g_rr.mem_dc = nullptr; g_rr.dib = nullptr; g_rr.old_bmp = nullptr; g_rr.bits = nullptr;
         }
 
-        D3D11_TEXTURE2D_DESC td{};
-        td.Width = w;
-        td.Height = h;
-        td.MipLevels = 1;
-        td.ArraySize = 1;
-        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        td.SampleDesc.Count = 1;
-        td.Usage = D3D11_USAGE_DYNAMIC;
-        td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        if (FAILED(dev->CreateTexture2D(&td, nullptr, &g_rr.tex))) return false;
-        if (FAILED(dev->CreateShaderResourceView(g_rr.tex, nullptr, &g_rr.srv))) return false;
+        if (!ysx_overlay::CreateDynamicBgraTexture(dev, w, h, &g_rr.tex, &g_rr.srv)) return false;
 
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -722,7 +481,7 @@ bool EnsureRenderRes(ID3D11Device* dev, int w, int h) {
         g_rr.tex_w = w;
         g_rr.tex_h = h;
     }
-    return g_rr.vs && g_rr.ps && g_rr.il && g_rr.vb && g_rr.srv && g_rr.bits;
+    return g_rr.quad.vs && g_rr.quad.ps && g_rr.quad.il && g_rr.quad.vb && g_rr.srv && g_rr.bits;
 }
 
 // Blend a premultiplied pixel (r,g,b,a in 0..255) over dst (BGRA premul)
@@ -757,16 +516,37 @@ void FillRectAlpha(int x, int y, int rw, int rh, uint8_t r, uint8_t g, uint8_t b
     }
 }
 
-// Render crisp outlined text using a temporary grayscale mask DIB
+HFONT GetCachedFont(int font_px) {
+    for (int i = 0; i < 4; ++i) {
+        if (g_rr.font_cache_px[i] == font_px && g_rr.font_cache[i]) {
+            return g_rr.font_cache[i];
+        }
+    }
+    HFONT font = CreateFontW(-font_px, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    if (!font) return nullptr;
+    int slot = g_rr.font_cache_next % 4;
+    if (g_rr.font_cache[slot]) DeleteObject(g_rr.font_cache[slot]);
+    g_rr.font_cache[slot] = font;
+    g_rr.font_cache_px[slot] = font_px;
+    g_rr.font_cache_next = (slot + 1) % 4;
+    return font;
+}
+
+// Render crisp outlined text using a cached DC/font and temporary grayscale mask DIB
 void DrawOutlinedText(int x, int y, int font_px, const wchar_t* text,
                       uint8_t fr, uint8_t fg, uint8_t fb, uint8_t fa,
                       bool align_right = false) {
     if (!text || !text[0] || fa == 0) return;
 
-    HDC tmp_dc = CreateCompatibleDC(nullptr);
-    HFONT font = CreateFontW(-font_px, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
+    if (!g_rr.tmp_dc) {
+        g_rr.tmp_dc = CreateCompatibleDC(nullptr);
+        if (!g_rr.tmp_dc) return;
+    }
+    HDC tmp_dc = g_rr.tmp_dc;
+    HFONT font = GetCachedFont(font_px);
+    if (!font) return;
     HGDIOBJ old_font = SelectObject(tmp_dc, font);
 
     SIZE sz{};
@@ -776,8 +556,6 @@ void DrawOutlinedText(int x, int y, int font_px, const wchar_t* text,
     int mh = sz.cy + pad * 2;
     if (mw <= 0 || mh <= 0 || mw > 1024 || mh > 256) {
         SelectObject(tmp_dc, old_font);
-        DeleteObject(font);
-        DeleteDC(tmp_dc);
         return;
     }
 
@@ -792,8 +570,6 @@ void DrawOutlinedText(int x, int y, int font_px, const wchar_t* text,
     HBITMAP mbmp = CreateDIBSection(tmp_dc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&mbits), nullptr, 0);
     if (!mbmp || !mbits) {
         SelectObject(tmp_dc, old_font);
-        DeleteObject(font);
-        DeleteDC(tmp_dc);
         return;
     }
     HGDIOBJ old_mbmp = SelectObject(tmp_dc, mbmp);
@@ -850,8 +626,6 @@ void DrawOutlinedText(int x, int y, int font_px, const wchar_t* text,
     SelectObject(tmp_dc, old_mbmp);
     DeleteObject(mbmp);
     SelectObject(tmp_dc, old_font);
-    DeleteObject(font);
-    DeleteDC(tmp_dc);
 }
 
 void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw, int ch) {
@@ -944,11 +718,27 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
 
     if (!s.valid) return;
 
-    // Hot-reload config.ini every 500ms so position/font tweaks apply live without restarting.
-    static ULONGLONG s_last_reload_ms = 0;
-    if (now - s_last_reload_ms >= 500) {
-        s_last_reload_ms = now;
-        LoadConfig();
+    // Hot-reload config.ini only when file write time changes (checked every 500ms).
+    static ULONGLONG s_last_stat_ms = 0;
+    static FILETIME s_last_ini_ft{};
+    static bool s_ini_ft_valid = false;
+    bool cfg_changed = false;
+    if (now - s_last_stat_ms >= 500) {
+        s_last_stat_ms = now;
+        if (!g_mod_dir.empty()) {
+            const std::string ini_path = g_mod_dir + "config.ini";
+            WIN32_FILE_ATTRIBUTE_DATA fad{};
+            if (GetFileAttributesExA(ini_path.c_str(), GetFileExInfoStandard, &fad)) {
+                if (!s_ini_ft_valid ||
+                    fad.ftLastWriteTime.dwLowDateTime != s_last_ini_ft.dwLowDateTime ||
+                    fad.ftLastWriteTime.dwHighDateTime != s_last_ini_ft.dwHighDateTime) {
+                    s_last_ini_ft = fad.ftLastWriteTime;
+                    s_ini_ft_valid = true;
+                    LoadConfig();
+                    cfg_changed = true;
+                }
+            }
+        }
     }
 
     // Native HUD show/hide sync: hide if updater stopped OR player_hpbar "root" node alpha (W[0x08]+0x68) is 0.
@@ -969,19 +759,66 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
     const int tex_w = std::max(240, static_cast<int>(std::lround(420.0f * scale)));
     const int tex_h = std::max(80,  static_cast<int>(std::lround(112.0f * scale)));
 
+    const bool dev_or_size_changed = (g_rr.dev != dev || g_rr.tex_w != tex_w || g_rr.tex_h != tex_h);
     if (!EnsureRenderRes(dev, tex_w, tex_h)) return;
 
-    std::memset(g_rr.bits, 0, static_cast<size_t>(tex_w) * tex_h * 4);
+    const bool flash_active = (g_cfg.show_bar_flash && s.flash_start_ms > 0 && (now - s.flash_start_ms) < 750);
+    const bool gain_active  = (g_cfg.show_gain_popup && s.gain_start_ms > 0 && s.gain_amount > 0 && (now - s.gain_start_ms) < 1450);
+    const bool lvup_active  = (g_cfg.show_level_up && s.levelup_start_ms > 0 && (now - s.levelup_start_ms) < 2100);
+    const bool any_anim     = flash_active || gain_active || lvup_active;
+    const uint8_t base_a    = static_cast<uint8_t>(std::lround(255.0f * eff_alpha));
 
-    const int bar_w = static_cast<int>(std::lround(g_cfg.bar_width * scale));
-    const int bar_h = std::max(2, static_cast<int>(std::lround(g_cfg.bar_height * scale)));
-    const int bar_x = tex_w - bar_w - static_cast<int>(std::lround(12.0f * scale));
-    const int bar_y = tex_h - bar_h - static_cast<int>(std::lround(10.0f * scale));
+    struct TexCacheKey {
+        bool valid = false;
+        int64_t cur_in_lv = -1;
+        int64_t need_in_lv = -1;
+        uint8_t base_a = 0;
+        int tex_w = 0;
+        int tex_h = 0;
+        int bar_w = 0;
+        int bar_h = 0;
+        int text_ox = 0;
+        int text_oy = 0;
+        int font_size = 0;
+        bool last_had_anim = false;
+    };
+    struct VbCacheKey {
+        bool valid = false;
+        int cw = 0;
+        int ch = 0;
+        int tex_w = 0;
+        int tex_h = 0;
+        int right_margin = 0;
+        int bottom_margin = 0;
+    };
+    static TexCacheKey s_tex_key{};
+    static VbCacheKey  s_vb_key{};
 
-    // 1. EXP bar flash / catch-up glow on EXP gain
-    if (g_cfg.show_bar_flash && s.flash_start_ms > 0) {
-        ULONGLONG dt = now - s.flash_start_ms;
-        if (dt < 750) {
+    const bool tex_dirty =
+        dev_or_size_changed || cfg_changed || any_anim || s_tex_key.last_had_anim ||
+        !s_tex_key.valid ||
+        s_tex_key.cur_in_lv  != s.cur_in_lv ||
+        s_tex_key.need_in_lv != s.need_in_lv ||
+        s_tex_key.base_a     != base_a ||
+        s_tex_key.tex_w      != tex_w ||
+        s_tex_key.tex_h      != tex_h ||
+        s_tex_key.bar_w      != g_cfg.bar_width ||
+        s_tex_key.bar_h      != g_cfg.bar_height ||
+        s_tex_key.text_ox    != g_cfg.text_offset_x ||
+        s_tex_key.text_oy    != g_cfg.text_offset_y ||
+        s_tex_key.font_size  != g_cfg.font_size;
+
+    if (tex_dirty) {
+        std::memset(g_rr.bits, 0, static_cast<size_t>(tex_w) * tex_h * 4);
+
+        const int bar_w = static_cast<int>(std::lround(g_cfg.bar_width * scale));
+        const int bar_h = std::max(2, static_cast<int>(std::lround(g_cfg.bar_height * scale)));
+        const int bar_x = tex_w - bar_w - static_cast<int>(std::lround(12.0f * scale));
+        const int bar_y = tex_h - bar_h - static_cast<int>(std::lround(10.0f * scale));
+
+        // 1. EXP bar flash / catch-up glow on EXP gain
+        if (flash_active) {
+            ULONGLONG dt = now - s.flash_start_ms;
             float t = static_cast<float>(dt) / 750.0f;
             float inv = 1.0f - t;
             uint8_t a = static_cast<uint8_t>(std::lround(210.0f * inv * inv * eff_alpha));
@@ -990,25 +827,22 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
             if (x1 <= x0) x1 = std::min(bar_x + bar_w, x0 + static_cast<int>(6 * scale));
             FillRectAlpha(x0, bar_y - 1, x1 - x0, bar_h + 2, 255, 240, 140, a);
         }
-    }
 
-    // 2. Current / Next EXP readout right above EXP_Bar
-    const int font_px = std::max(9, static_cast<int>(std::lround(g_cfg.font_size * scale)));
-    wchar_t exp_buf[96]{};
-    if (s.need_in_lv > 0) {
-        swprintf_s(exp_buf, L"%lld / %lld", (long long)s.cur_in_lv, (long long)s.need_in_lv);
-    } else {
-        swprintf_s(exp_buf, L"MAX");
-    }
-    int tx = bar_x + static_cast<int>(std::lround(g_cfg.text_offset_x * scale));
-    int ty = bar_y + static_cast<int>(std::lround(g_cfg.text_offset_y * scale));
-    uint8_t base_a = static_cast<uint8_t>(std::lround(255.0f * eff_alpha));
-    DrawOutlinedText(tx, ty, font_px, exp_buf, 255, 248, 220, base_a, false);
+        // 2. Current / Next EXP readout right above EXP_Bar
+        const int font_px = std::max(9, static_cast<int>(std::lround(g_cfg.font_size * scale)));
+        wchar_t exp_buf[96]{};
+        if (s.need_in_lv > 0) {
+            swprintf_s(exp_buf, L"%lld / %lld", (long long)s.cur_in_lv, (long long)s.need_in_lv);
+        } else {
+            swprintf_s(exp_buf, L"MAX");
+        }
+        int tx = bar_x + static_cast<int>(std::lround(g_cfg.text_offset_x * scale));
+        int ty = bar_y + static_cast<int>(std::lround(g_cfg.text_offset_y * scale));
+        DrawOutlinedText(tx, ty, font_px, exp_buf, 255, 248, 220, base_a, false);
 
-    // 3. Floating "+N EXP" gain animation (anchored to tx/ty so it always follows the EXP readout)
-    if (g_cfg.show_gain_popup && s.gain_start_ms > 0 && s.gain_amount > 0) {
-        ULONGLONG dt = now - s.gain_start_ms;
-        if (dt < 1450) {
+        // 3. Floating "+N EXP" gain animation (anchored to tx/ty so it always follows the EXP readout)
+        if (gain_active) {
+            ULONGLONG dt = now - s.gain_start_ms;
             float t = static_cast<float>(dt) / 1450.0f;
             float rise = (1.0f - (1.0f - t) * (1.0f - t)) * 28.0f * scale;
             float alpha_f = (t < 0.65f) ? 1.0f : (1.0f - (t - 0.65f) / 0.35f);
@@ -1019,12 +853,10 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
                              std::max(10, static_cast<int>(std::lround((g_cfg.font_size + 1) * scale))),
                              gain_buf, 255, 214, 72, a, false);
         }
-    }
 
-    // 4. "LEVEL UP!" flash banner (anchored to tx/ty so it always follows the EXP readout)
-    if (g_cfg.show_level_up && s.levelup_start_ms > 0) {
-        ULONGLONG dt = now - s.levelup_start_ms;
-        if (dt < 2100) {
+        // 4. "LEVEL UP!" flash banner (anchored to tx/ty so it always follows the EXP readout)
+        if (lvup_active) {
+            ULONGLONG dt = now - s.levelup_start_ms;
             float t = static_cast<float>(dt) / 2100.0f;
             float alpha_f = (t < 0.2f) ? (t / 0.2f) : ((t > 0.72f) ? (1.0f - (t - 0.72f) / 0.28f) : 1.0f);
             uint8_t a = static_cast<uint8_t>(std::lround(255.0f * std::max(0.0f, std::min(1.0f, alpha_f)) * eff_alpha));
@@ -1034,91 +866,63 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
                              std::max(12, static_cast<int>(std::lround((g_cfg.font_size + 3) * scale))),
                              lv_buf, 255, 224, 96, a, false);
         }
+
+        // Upload ARGB buffer to GPU texture
+        ysx_overlay::UploadBgraTexture(ctx, g_rr.tex, g_rr.bits, tex_w, tex_h);
+
+        s_tex_key.valid = true;
+        s_tex_key.cur_in_lv = s.cur_in_lv;
+        s_tex_key.need_in_lv = s.need_in_lv;
+        s_tex_key.base_a = base_a;
+        s_tex_key.tex_w = tex_w;
+        s_tex_key.tex_h = tex_h;
+        s_tex_key.bar_w = g_cfg.bar_width;
+        s_tex_key.bar_h = g_cfg.bar_height;
+        s_tex_key.text_ox = g_cfg.text_offset_x;
+        s_tex_key.text_oy = g_cfg.text_offset_y;
+        s_tex_key.font_size = g_cfg.font_size;
+        s_tex_key.last_had_anim = any_anim;
     }
 
-    // Upload ARGB buffer to GPU texture
-    D3D11_MAPPED_SUBRESOURCE ms{};
-    if (SUCCEEDED(ctx->Map(g_rr.tex, 0, D3D11_MAP_WRITE_DISCARD, 0, &ms))) {
-        const uint8_t* src = reinterpret_cast<const uint8_t*>(g_rr.bits);
-        uint8_t* dst = static_cast<uint8_t*>(ms.pData);
-        const size_t row_bytes = static_cast<size_t>(tex_w) * 4;
-        for (int y = 0; y < tex_h; ++y) {
-            std::memcpy(dst + y * ms.RowPitch, src + y * row_bytes, row_bytes);
-        }
-        ctx->Unmap(g_rr.tex, 0);
+    const bool vb_dirty =
+        dev_or_size_changed || cfg_changed || !s_vb_key.valid ||
+        s_vb_key.cw != cw || s_vb_key.ch != ch ||
+        s_vb_key.tex_w != tex_w || s_vb_key.tex_h != tex_h ||
+        s_vb_key.right_margin != g_cfg.bar_right_margin ||
+        s_vb_key.bottom_margin != g_cfg.bar_bottom_margin;
+
+    if (vb_dirty) {
+        // Destination quad aligned to bottom-right EXP_Bar
+        const int dst_right  = cw - static_cast<int>(std::lround(g_cfg.bar_right_margin * scale)) + static_cast<int>(std::lround(12.0f * scale));
+        const int dst_bottom = ch - static_cast<int>(std::lround(g_cfg.bar_bottom_margin * scale)) + static_cast<int>(std::lround(10.0f * scale));
+        g_rr.quad.UpdateRectPixels(ctx,
+                                   static_cast<float>(dst_right - tex_w),
+                                   static_cast<float>(dst_bottom - tex_h),
+                                   static_cast<float>(dst_right),
+                                   static_cast<float>(dst_bottom),
+                                   cw, ch);
+
+        s_vb_key.valid = true;
+        s_vb_key.cw = cw;
+        s_vb_key.ch = ch;
+        s_vb_key.tex_w = tex_w;
+        s_vb_key.tex_h = tex_h;
+        s_vb_key.right_margin = g_cfg.bar_right_margin;
+        s_vb_key.bottom_margin = g_cfg.bar_bottom_margin;
     }
 
-    // Destination quad aligned to bottom-right EXP_Bar
-    const int dst_right  = cw - static_cast<int>(std::lround(g_cfg.bar_right_margin * scale)) + static_cast<int>(std::lround(12.0f * scale));
-    const int dst_bottom = ch - static_cast<int>(std::lround(g_cfg.bar_bottom_margin * scale)) + static_cast<int>(std::lround(10.0f * scale));
-    const float x0 = 2.0f * (static_cast<float>(dst_right - tex_w) / cw) - 1.0f;
-    const float x1 = 2.0f * (static_cast<float>(dst_right) / cw) - 1.0f;
-    const float y0 = 1.0f - 2.0f * (static_cast<float>(dst_bottom - tex_h) / ch);
-    const float y1 = 1.0f - 2.0f * (static_cast<float>(dst_bottom) / ch);
-
-    Vertex verts[6] = {
-        {x0, y0, 0.0f, 0.0f}, {x1, y0, 1.0f, 0.0f}, {x0, y1, 0.0f, 1.0f},
-        {x1, y0, 1.0f, 0.0f}, {x1, y1, 1.0f, 1.0f}, {x0, y1, 0.0f, 1.0f},
-    };
-    D3D11_MAPPED_SUBRESOURCE vms{};
-    if (SUCCEEDED(ctx->Map(g_rr.vb, 0, D3D11_MAP_WRITE_DISCARD, 0, &vms))) {
-        std::memcpy(vms.pData, verts, sizeof(verts));
-        ctx->Unmap(g_rr.vb, 0);
-    }
-
-    // Save D3D11 pipeline state minimally and draw
-    ID3D11RenderTargetView* old_rtv = nullptr;
-    ID3D11DepthStencilView* old_dsv = nullptr;
-    ctx->OMGetRenderTargets(1, &old_rtv, &old_dsv);
-    D3D11_VIEWPORT old_vp{};
-    UINT num_vp = 1;
-    ctx->RSGetViewports(&num_vp, &old_vp);
-    ID3D11BlendState* old_bs = nullptr;
-    FLOAT old_bf[4]{};
-    UINT old_sm = 0;
-    ctx->OMGetBlendState(&old_bs, old_bf, &old_sm);
-    ID3D11DepthStencilState* old_ds = nullptr;
-    UINT old_sref = 0;
-    ctx->OMGetDepthStencilState(&old_ds, &old_sref);
-    ID3D11RasterizerState* old_rs = nullptr;
-    ctx->RSGetState(&old_rs);
+    // Save/restore full touched D3D11 pipeline state via RAII guard
+    ysx_overlay::D3D11StateGuard state_guard(ctx);
 
     ID3D11Texture2D* back = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
     if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) && back) {
         if (SUCCEEDED(dev->CreateRenderTargetView(back, nullptr, &rtv)) && rtv) {
-            D3D11_VIEWPORT vp{0, 0, static_cast<float>(cw), static_cast<float>(ch), 0.0f, 1.0f};
-            ctx->RSSetViewports(1, &vp);
-            ctx->OMSetRenderTargets(1, &rtv, nullptr);
-            FLOAT bf[4]{0, 0, 0, 0};
-            ctx->OMSetBlendState(g_rr.blend, bf, 0xFFFFFFFF);
-            ctx->OMSetDepthStencilState(g_rr.ds, 0);
-            ctx->RSSetState(g_rr.rast);
-            UINT stride = sizeof(Vertex), offset = 0;
-            ctx->IASetInputLayout(g_rr.il);
-            ctx->IASetVertexBuffers(0, 1, &g_rr.vb, &stride, &offset);
-            ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-            ctx->VSSetShader(g_rr.vs, nullptr, 0);
-            ctx->PSSetShader(g_rr.ps, nullptr, 0);
-            ctx->PSSetShaderResources(0, 1, &g_rr.srv);
-            ctx->PSSetSamplers(0, 1, &g_rr.samp);
-            ctx->Draw(6, 0);
+            g_rr.quad.Draw(ctx, rtv, g_rr.srv, cw, ch);
             rtv->Release();
         }
         back->Release();
     }
-
-    // Restore pipeline state
-    ctx->OMSetRenderTargets(1, &old_rtv, old_dsv);
-    if (num_vp > 0) ctx->RSSetViewports(1, &old_vp);
-    ctx->OMSetBlendState(old_bs, old_bf, old_sm);
-    ctx->OMSetDepthStencilState(old_ds, old_sref);
-    ctx->RSSetState(old_rs);
-    if (old_rtv) old_rtv->Release();
-    if (old_dsv) old_dsv->Release();
-    if (old_bs) old_bs->Release();
-    if (old_ds) old_ds->Release();
-    if (old_rs) old_rs->Release();
 }
 
 } // namespace
@@ -1133,7 +937,6 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
     if (!InstallHook()) {
         return 0;
     }
-    InstallAddExpHook(); // temporary debug logger for enemy EXP verification
     if (api->api_version >= 2 && api->register_present_callback) {
         api->register_present_callback(api->mod_id, &OnPresent);
         LogInfo("PRESENT_OK", "Registered EXP HUD Present overlay callback.");
@@ -1154,7 +957,6 @@ extern "C" __declspec(dllexport) void YsXMod_Shutdown(void) {
     if (g_api && g_api->api_version >= 2 && g_api->register_present_callback) {
         g_api->register_present_callback(g_api->mod_id, nullptr);
     }
-    RemoveAddExpHook();
     RemoveHook();
     ReleaseRenderRes();
     LogInfo("SHUTDOWN", "EXP HUD plugin shut down cleanly.");

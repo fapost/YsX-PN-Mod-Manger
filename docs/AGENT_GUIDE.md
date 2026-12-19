@@ -48,13 +48,14 @@
 
 ### 源码与工作区（`_cn_work/`）
 - `src/`：`winmm.dll` 宿主源码
-  - `chs_mod_plugin.h`：插件 C ABI 规范（`YSX_MOD_PLUGIN_API_VERSION = 1u`）
-  - `mod_manager.cpp`：MOD 扫描、插件加载、`F8` DX11 面板、冻结帧暂停循环、`GetRawInputBuffer`/`QPC` IAT Hook、`ReturnToTitle_UI`
+  - `chs_mod_plugin.h`：插件 C ABI 规范
+  - `overlay_quad.h`：纯头文件 D3D11 叠加层公共工具（`QuadPipeline`、`CreateDynamicBgraTexture`、`UploadBgraTexture`、`D3D11StateGuard`），新增 HUD 插件请直接 `#include "overlay_quad.h"` 复用，避免重复手写着色器/状态保护样板
+  - `mod_manager.cpp`：MOD 扫描、插件加载、`F8` DX11 面板、冻结帧暂停循环、`GetRawInputBuffer`/`QPC` IAT Hook、`ReturnToTitle_UI`（已整合 `ReadKeyValueFile`、`UiButton`/`draw_button`、`FileExists` 与 `D3D11StateGuard`）
   - `lang_hooks.cpp` / `vfs_overlay.cpp` / `aob_scanner.cpp` / `winmm_proxy.cpp` / `winmm.def` / `chs_mod_core.h`
 - `plugins/`：各 MOD 的独立插件源码
   - `one_hit_999999/plugin.cpp`：实时 999999 伤害开关
   - `dana_karja/plugin.cpp`：丹娜外观资源自检 + 卡嘉/丹娜斧头挂点每帧实时栈矩阵偏移
-  - `exp_hud/plugin.cpp`：`AddExp` Hook 与实时经验显示插件
+  - `exp_hud/plugin.cpp`：`SetExpBarRatio` Hook 与实时经验条 HUD 插件（复用 `overlay_quad.h`，已移除临时 `AddExp` 调试钩子）
 - `scripts/`：构建、体检、文本打包、逆向扫描、发布脚本（注意：**`.ps1` 含中文时必须 UTF-8 BOM 或保持纯 ASCII**）
 - `docs/`：本文件及分析文档；`_cn_work/PROGRESS.md` 为最新总进度；`_cn_work/model_inspect/` 为逆向转储文本
 

@@ -20,6 +20,7 @@ EXCLUDED_MODS = {"zh_cn"}
 DEFAULT_MODS_CFG = (
     "# Ys X Proud Nordics MOD Manager config (1=enabled, 0=disabled)\r\n"
     "dana_karja=0\r\n"
+    "exp_hud=0\r\n"
     "one_hit_999999=0\r\n"
 )
 README_TXT = (
@@ -32,6 +33,7 @@ README_TXT = (
     "\r\n"
     "内置示例 MOD（默认关闭）：\r\n"
     "- dana_karja      ：丹娜替换卡嘉模型（含 plugin.dll 与运行时挂点偏移）\r\n"
+    "- exp_hud         ：实时经验显示插件（AddExp Hook）\r\n"
     "- one_hit_999999  ：一刀999999（支持 F8 实时热开关）\r\n"
     "\r\n"
     "说明：本发布包不包含任何汉化包（zh_cn），如需挂载汉化或其他 MOD，放入 \"YsX PN Mod\\mods\\<mod_id>\\\" 即可。\r\n"

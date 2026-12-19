@@ -19,13 +19,14 @@ YsX-PN-Mod-Manger/
 │   ├── winmm.def             # 导出符号定义
 │   ├── aob_scanner.cpp       # 严格唯一特征码扫描（仅命中 1 次时生效）与日志
 │   ├── chs_mod_core.h        # 宿主核心接口（路径统一指向 YsX PN Mod\）
-│   ├── chs_mod_plugin.h      # 插件 API 定义（YsXModHostAPI v1）
+│   ├── chs_mod_plugin.h      # 插件 API 定义（YsXModHostAPI）
+│   ├── overlay_quad.h        # 纯头文件 D3D11 叠加层公共工具（QuadPipeline / 动态纹理 / D3D11StateGuard）
 │   ├── mod_manager.cpp       # MOD 发现、mods.cfg、F8 DX11 面板、暂停/输入拦截、IAT Hook
 │   ├── lang_hooks.cpp        # 独立语言槽位（enum=7）、VFS 散文件覆盖与 SetText 实时替换框架
 │   └── vfs_overlay.cpp       # 文件打开监测（CreateFileW/A、UCRT/MSVCP stdio）
 ├── plugins/
 │   ├── dana_karja/           # 示例插件：模型替换 + 每帧栈矩阵挂点微调
-│   ├── exp_hud/              # 示例插件：实时经验显示（AddExp Hook）
+│   ├── exp_hud/              # 示例插件：实时经验条 HUD（SetExpBarRatio Hook + overlay_quad.h）
 │   └── one_hit_999999/       # 示例插件：运行时动态秒杀（F8 实时热开关）
 ├── scripts/
 │   └── build_plugins_and_winmm.ps1  # 编译并部署宿主与插件 DLL

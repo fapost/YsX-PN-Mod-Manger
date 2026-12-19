@@ -34,11 +34,20 @@
   - 静态烤死偏移版 `equ0100.mdl` 已安全移至 `_cn_work\backup\equ0100.mdl`；冗余测试文件（`equ0199.*`、mod 目录下的 `t_costume.tbl`）已清理。
   - 通过 **`AttachChildModel` 双探针 + `SyncOneAttachment` 栈矩阵 Hook** 实现卡嘉/丹娜武器挂点实时偏移（`{0.055f, 0.020f, 0.000f}`）与 `YsXMod_OnToggle(int enabled)` 瞬时开关（零堆内存写入、不会被动画覆写、不误伤亚特鲁、切场景/回标题安全）。
   - 实机日志确认：`[SYNC_HIT] pnode=0000036B16ECFA40 child=0000036B16FC7080 wpos=(-0.1290,6.0016,6.3633)->(-0.1902,5.9819,6.3657)`。
-- **`exp_hud\plugin.dll`**（✅ 实机验证无崩溃）
-  - 挂钩 `AddExp`（`RVA 0x330C30`）采集经验变动样本与实时经验显示。
-  - 修复 `InstallAddExpHook()` 中 `std::memset(patch, 0x90, sizeof(patch))` 覆写 `FF 25` 的 `disp32` 字节（`patch[2..5]`）导致的 `0xC0000005` 崩溃，改为清零初始化且仅对 `patch + 14` 之后填充 `0x90`。
+- **`exp_hud\plugin.dll`**（已优化并清理临时调试钩子，待重编实机验证）
+  - 挂钩 `SetExpBarRatio`（`RVA 0x06F1820`）实现原生经验条数值/升级/浮动 `+EXP` 叠加层显示，已移除临时 `AddExp` 小怪调试钩子。
+  - 已切换复用纯头文件 **`src\overlay_quad.h`**（`QuadPipeline`、`CreateDynamicBgraTexture`、`UploadBgraTexture`、`D3D11StateGuard`），并加入纹理/顶点脏缓存、`HFONT` 与 `tmp_dc` 复用、`config.ini` 时间戳热重载。
 
-### 3. `F8` MOD 管理器界面与输入/暂停控制（✅ 实机验证完美）
+### 3. 代码整合（`src\overlay_quad.h` & `src\mod_manager.cpp`，待重编验证）
+- **新增纯头文件 `src\overlay_quad.h`**：在不改动 `winmm.dll` 导出 ABI 的前提下，抽出 `QuadPipeline`（着色器/VB/绘制）、动态 `BGRA8` 纹理创建与上传、以及 RAII `D3D11StateGuard`（完整保存/恢复 `RTV`/`DSV`/`VP`/`BS`/`DS`/`RS`/`IL`/`VB`/`Topology`/`VS`/`PS`+`ClassInstance`/`SRV`/`Sampler`），供 `mod_manager.cpp` 与 `exp_hud`（及未来 HUD 插件）复用。
+- **整合 `src\mod_manager.cpp`**：
+  - 合并 `LoadModsConfig` 与 `ReadModIni` 为统一 `ReadKeyValueFile`（补齐 `mods.cfg` 的 UTF-8 BOM 剥离）。
+  - 抽象 `UiButton` 状态结构与 `draw_button` 辅助函数，统一 5 个面板按钮的绘制、悬停与点击判定。
+  - 抽取 `FileExists` 辅助函数，简化 `ResolveChsAssetPath` 与 `ResolveModOverridePath`。
+  - 在 `Hook_Present` 的 `F8` 冻结帧暂停循环内接入 `D3D11StateGuard`，补齐退出时完整 D3D11 管线状态恢复。
+- **修正 `scripts\build_plugins_and_winmm.ps1` 第 5 行提示文案**，补上 `exp_hud`。
+
+### 4. `F8` MOD 管理器界面与输入/暂停控制（✅ 实机验证完美）
 - **界面**：默认完全隐藏（无右上角胶囊）；默认居中、标题栏右侧带 `关闭 [F8]`、按住标题栏拖拽并限制在窗口内。
 - **鼠标显示**：打开时解除 `ClipCursor` 并强制显示箭头，关闭时精确恢复 `ShowCursor` 计数。
 - **双层鼠标输入断流**（阻止点击/滚轮/视角泄漏给游戏）：
