@@ -1,4 +1,4 @@
-项目效果：含游戏汉化，dana替换序章卡嘉替mod，一刀秒杀，非流程内热切换人物mod演示，本项目不提供汉化文件，请去百度伊苏吧寻找相关资源。
+项目效果：含游戏汉化，dana替换序章卡嘉替mod，一刀秒杀，非流程内热切换人物mod演示，本项目不提供汉化文件，请去百度伊苏吧寻找相关资源。 
 https://www.bilibili.com/video/BV18MUizWEGW
 # YsX PN Mod Manager
 
@@ -56,6 +56,7 @@ YsX-PN-Mod-Manger/
 
 - **零覆盖侧载宿主 (`winmm.dll`)**
   - 完整转发 `WINMM.dll` 的 23 个导入符号（兼容 `ysx_pn.exe`、`EOSSDK-Win64-Shipping.dll` 与 `SDL2.dll`）。
+
   - 严格唯一 AOB 扫描：特征码命中数不为 `1` 时自动跳过对应模块并写日志，避免版本变动导致崩溃。
 - **VFS 散文件覆盖与资源路由**
   - 挂钩 `FileStream::Open`，按 `mods.cfg` 顺序优先从已启用 MOD 的 `override/` 目录读取本地散文件，并支持语言目录前缀回退（如 `table_eng\` → `table\`、`script_eng\` → `script\`、`ui_eng\` → `ui\`）。
@@ -75,6 +76,11 @@ YsX-PN-Mod-Manger/
   - `QueryPerformanceCounter` Hook 与挂点追踪全部采用无锁 `std::atomic`，已移除每帧 `VirtualQuery`，启动期以外几乎无额外系统调用开销。
 
 ---
+<img width="2560" height="1440" alt="20261219144137_1" src="https://github.com/user-attachments/assets/e6f80e00-4076-4086-a339-8156952ee52b" />
+<img width="2560" height="1440" alt="20261219144119_1" src="https://github.com/user-attachments/assets/128727ec-6c5e-49d8-bb3c-e41fcfd2edcc" />
+<img width="2560" height="1440" alt="20261219144206_1" src="https://github.com/user-attachments/assets/a4767b7d-0934-4d1c-bb8c-6a60c4325b64" />
+<img width="2560" height="1440" alt="20261219144232_1" src="https://github.com/user-attachments/assets/560e1479-8913-4f7c-a8cc-2d5f72107694" />
+<img width="2560" height="1440" alt="20261219144247_1" src="https://github.com/user-attachments/assets/b86b02b9-3090-4fcb-ac6d-ebf40810b4dd" />
 
 ## 还能做什么（尚未实现）
 
