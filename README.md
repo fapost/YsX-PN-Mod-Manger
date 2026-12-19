@@ -98,3 +98,12 @@ YsX-PN-Mod-Manger/
    编译产物会部署为 `<游戏根目录>\winmm.dll` 以及 `<游戏根目录>\YsX PN Mod\mods\<id>\plugin.dll`。
 
 > 详细 Hook 地址、特征码、结构体偏移与已知避坑事项请参见 [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md)。
+
+---
+
+## 开源协议
+
+本项目源码采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。
+
+- 基于本项目源码修改、衍生并分发的作品，同样须遵守 GPL-3.0 协议并公开源码。
+- 本协议**仅适用于本仓库的自研源码与文档**，不包含 *Ys X: Proud Nordics* 游戏本体、版权资产或任何第三方汉化包。
