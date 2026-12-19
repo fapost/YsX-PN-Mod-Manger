@@ -22,14 +22,15 @@ YsX-PN-Mod-Manger/
 │   ├── chs_mod_plugin.h      # 插件 API 定义（YsXModHostAPI）
 │   ├── overlay_quad.h        # 纯头文件 D3D11 叠加层公共工具（QuadPipeline / 动态纹理 / D3D11StateGuard）
 │   ├── mod_manager.cpp       # MOD 发现、mods.cfg、F8 DX11 面板、暂停/输入拦截、IAT Hook
-│   ├── lang_hooks.cpp        # 独立语言槽位（enum=7）、VFS 散文件覆盖与 SetText 实时替换框架
-│   └── vfs_overlay.cpp       # 文件打开监测（CreateFileW/A、UCRT/MSVCP stdio）
+│   └── lang_hooks.cpp        # 独立语言槽位（enum=7）、VFS 散文件覆盖与 SetText 实时替换框架
 ├── plugins/
 │   ├── dana_karja/           # 示例插件：模型替换 + 每帧栈矩阵挂点微调
 │   ├── exp_hud/              # 示例插件：实时经验条 HUD（SetExpBarRatio Hook + overlay_quad.h）
-│   └── one_hit_999999/       # 示例插件：运行时动态秒杀（F8 实时热开关）
+│   ├── god_mode/             # 示例插件：玩家无敌（直接伤害/即死/DoT 三点拦截，F8 实时热开关）
+│   └── one_hit_999999/       # 示例插件：运行时一刀999999（含破甲 999999，F8 实时热开关）
 ├── scripts/
-│   └── build_plugins_and_winmm.ps1  # 编译并部署宿主与插件 DLL
+│   ├── build_plugins_and_winmm.ps1     # 编译并部署宿主与全部插件 DLL
+│   └── package_mod_manager_release.py  # 打包无汉化版 MOD 管理器 Release ZIP
 ├── docs/
 │   └── AGENT_GUIDE.md        # Hook 地址、AOB、结构体偏移与避坑指南
 └── PROGRESS.md               # 开发进度记录
@@ -41,15 +42,16 @@ YsX-PN-Mod-Manger/
 <游戏根目录>/
 ├── winmm.dll
 └── YsX PN Mod/
-    ├── logs/                 # 运行日志（chs_mod.log）
+    ├── logs/                 # 运行日志（chs_mod.log，每次启动自动清空重写）
     ├── mods.cfg              # 各 MOD 开关配置（1=启用，0=关闭）
     └── mods/
         ├── <mod_id>/
-        │   ├── mod.ini       # 名称（name=）与描述（desc=）
+        │   ├── mod.ini       # 名称（name=）、描述（desc=/description=）与默认开关（default_enabled=）
         │   ├── plugin.dll    # 可选：动态 Hook 插件
         │   └── override/     # 可选：按游戏相对路径组织的覆盖资源
         ├── dana_karja/
         ├── exp_hud/
+        ├── god_mode/
         └── one_hit_999999/
 ```
 
@@ -59,7 +61,6 @@ YsX-PN-Mod-Manger/
 
 - **零覆盖侧载宿主 (`winmm.dll`)**
   - 完整转发 `WINMM.dll` 的 23 个导入符号（兼容 `ysx_pn.exe`、`EOSSDK-Win64-Shipping.dll` 与 `SDL2.dll`）。
-
   - 严格唯一 AOB 扫描：特征码命中数不为 `1` 时自动跳过对应模块并写日志，避免版本变动导致崩溃。
 - **VFS 散文件覆盖与资源路由**
   - 挂钩 `FileStream::Open`，按 `mods.cfg` 顺序优先从已启用 MOD 的 `override/` 目录读取本地散文件，并支持语言目录前缀回退（如 `table_eng\` → `table\`、`script_eng\` → `script\`、`ui_eng\` → `ui\`）。
@@ -73,12 +74,13 @@ YsX-PN-Mod-Manger/
   - **完整输入与时钟隔离**：通过 `WndProc` + `USER32.dll!GetRawInputBuffer` IAT Hook 拦截鼠标/滚轮/原始输入；通过 `KERNEL32.dll!QueryPerformanceCounter` IAT Hook 补偿暂停期间流逝时间（带自旋防死锁保护）。
   - **安全返回标题**：面板内置「回标题界面」二次确认按钮，通过引擎原生 `"ToTitle"` 流程返回。
 - **插件化热插拔 API (`YsXModHostAPI`)**
-  - 向每个 `plugin.dll` 提供 `scan_text`、`alloc_near_exec`、统一日志与 `YsXMod_OnToggle(int enabled)` 实时开关回调。
+  - 向每个 `plugin.dll` 提供 `scan_text`、`alloc_near_exec`、`register_present_callback`、统一日志与 `YsXMod_OnToggle(int enabled)` 实时开关回调；所有 HUD 插件在宿主 `Hook_Present` 外层共享一次 `D3D11StateGuard` 状态保存/恢复。
   - **`dana_karja`**：演示跨作模型替换 + `AttachChildModel` 双探测识别骨骼（区分卡嘉/达娜与亚特鲁）+ `SyncOneAttachment` 每帧仅修改**栈上矩阵副本**微调武器挂点，零堆写入、无场景重载指针失效问题。
-  - **`exp_hud`**：演示 `AddExp` Hook 与实时经验信息显示插件。
-  - **`one_hit_999999`**：演示不改任何游戏数值表的纯运行时秒杀插件，支持 `F8` 内实时开关。
+  - **`exp_hud`**：演示 `SetExpBarRatio` Hook 与原生经验条实时数值/升级/+EXP 叠加层显示（含纹理/顶点脏缓存与 `config.ini` 热重载）。
+  - **`god_mode`**：演示玩家无敌插件，三点非重叠 Hook（`CStatus::AddHp` 底层扣血拦截允许回血、`CBasicChara::RecvDamage` 普攻/技能飘字归零、DoT 毒/燃烧飘字归零），支持 `F8` 实时热开关。
+  - **`one_hit_999999`**：演示不改任何游戏数值表的纯运行时一刀 999999（含装甲耐久破甲 999999），支持 `F8` 内实时热开关。
 - **热路径低开销**
-  - `QueryPerformanceCounter` Hook 与挂点追踪全部采用无锁 `std::atomic`，已移除每帧 `VirtualQuery`，启动期以外几乎无额外系统调用开销。
+  - `QueryPerformanceCounter` Hook 与挂点追踪全部采用无锁 `std::atomic`，每帧回调零堆分配，启动期以外几乎无额外系统调用开销。
 
 ---
 <img width="2560" height="1440" alt="20261219144137_1" src="https://github.com/user-attachments/assets/e6f80e00-4076-4086-a339-8156952ee52b" />
