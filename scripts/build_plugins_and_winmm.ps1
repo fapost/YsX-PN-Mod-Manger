@@ -55,7 +55,7 @@ if ($running) {
 
 Copy-Item -LiteralPath (Join-Path $root "_cn_work\build\winmm.dll") -Destination (Join-Path $root "winmm.dll") -Force
 
-$plugins = @("one_hit_999999", "dana_karja")
+$plugins = @("one_hit_999999", "dana_karja", "exp_hud")
 foreach ($id in $plugins) {
     $dstDir = Join-Path $root ("YsX PN Mod\mods\" + $id)
     if (-not (Test-Path -LiteralPath $dstDir)) {
@@ -66,4 +66,4 @@ foreach ($id in $plugins) {
     Write-Host "  Deployed: YsX PN Mod\mods\$id\plugin.dll" -ForegroundColor Green
 }
 
-Write-Host "Done! Host winmm.dll and both plugin DLLs are deployed." -ForegroundColor Green
+Write-Host "Done! Host winmm.dll and all plugin DLLs are deployed." -ForegroundColor Green

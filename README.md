@@ -25,6 +25,7 @@ YsX-PN-Mod-Manger/
 │   └── vfs_overlay.cpp       # 文件打开监测（CreateFileW/A、UCRT/MSVCP stdio）
 ├── plugins/
 │   ├── dana_karja/           # 示例插件：模型替换 + 每帧栈矩阵挂点微调
+│   ├── exp_hud/              # 示例插件：实时经验显示（AddExp Hook）
 │   └── one_hit_999999/       # 示例插件：运行时动态秒杀（F8 实时热开关）
 ├── scripts/
 │   └── build_plugins_and_winmm.ps1  # 编译并部署宿主与插件 DLL
@@ -47,6 +48,7 @@ YsX-PN-Mod-Manger/
         │   ├── plugin.dll    # 可选：动态 Hook 插件
         │   └── override/     # 可选：按游戏相对路径组织的覆盖资源
         ├── dana_karja/
+        ├── exp_hud/
         └── one_hit_999999/
 ```
 
@@ -60,9 +62,10 @@ YsX-PN-Mod-Manger/
   - 严格唯一 AOB 扫描：特征码命中数不为 `1` 时自动跳过对应模块并写日志，避免版本变动导致崩溃。
 - **VFS 散文件覆盖与资源路由**
   - 挂钩 `FileStream::Open`，按 `mods.cfg` 顺序优先从已启用 MOD 的 `override/` 目录读取本地散文件，并支持语言目录前缀回退（如 `table_eng\` → `table\`、`script_eng\` → `script\`、`ui_eng\` → `ui\`）。
-- **独立语言槽位与实时文本 Hook 框架**
+- **独立语言槽位与数据驱动文本 Hook 框架**
   - 运行时扩展游戏语言枚举（新增独立 `enum=7` `"Chinese"`）并扩容 `Localizer`（`[7][914]` → `[8][916]`）。
   - 支持外部字库/YAML 重定向与 `fdk::ui::Text::SetText` 实时词表替换（本仓库不含任何汉化资源文件；运行时若放入 `YsX PN Mod\mods\zh_cn\` 即可作为独立 MOD 启用或关闭）。
+  - **外部规则表 `ui_rules.tsv`**：支持 `EXACT`（O(1) 精确匹配，不限长度与纯 ASCII）、`TEMPLATE`（动态前后缀模板）、`REPLACE`（高优先级子串覆盖），增改 UI 提示词条**无需重新编译 `winmm.dll`**。
 - **`F8` DX11 MOD 管理器面板**
   - 进程内绘制悬浮面板：支持按住标题栏拖动、描述自动换行与按行动态算高、显示已启用计数与重启提示、一键打开 `mods/` 目录。
   - **真冻结帧暂停**：打开面板时抓取后备缓冲快照（`frozen_back`）并以 60Hz VSync 持续重绘覆盖层，彻底冻结游戏画面。
@@ -71,6 +74,7 @@ YsX-PN-Mod-Manger/
 - **插件化热插拔 API (`YsXModHostAPI`)**
   - 向每个 `plugin.dll` 提供 `scan_text`、`alloc_near_exec`、统一日志与 `YsXMod_OnToggle(int enabled)` 实时开关回调。
   - **`dana_karja`**：演示跨作模型替换 + `AttachChildModel` 双探测识别骨骼（区分卡嘉/达娜与亚特鲁）+ `SyncOneAttachment` 每帧仅修改**栈上矩阵副本**微调武器挂点，零堆写入、无场景重载指针失效问题。
+  - **`exp_hud`**：演示 `AddExp` Hook 与实时经验信息显示插件。
   - **`one_hit_999999`**：演示不改任何游戏数值表的纯运行时秒杀插件，支持 `F8` 内实时开关。
 - **热路径低开销**
   - `QueryPerformanceCounter` Hook 与挂点追踪全部采用无锁 `std::atomic`，已移除每帧 `VirtualQuery`，启动期以外几乎无额外系统调用开销。

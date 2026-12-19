@@ -54,6 +54,9 @@ struct LoadedPlugin {
 };
 
 std::unordered_map<std::string, std::unique_ptr<LoadedPlugin>> g_plugins;
+std::mutex g_present_cb_mtx;
+std::vector<std::pair<std::string, YsXMod_Present_Fn>> g_present_cbs;
+std::atomic<int> g_present_cb_count{0};
 
 std::string ToLowerAscii(const std::string& s) {
     std::string out = s;
@@ -104,6 +107,20 @@ void Host_LogError(const char* module, const char* code, const char* msg, int po
     LogError(module ? module : "PLUGIN", code ? code : "ERR", msg ? msg : "", popup != 0);
 }
 
+void Host_RegisterPresentCallback(const char* mod_id, YsXMod_Present_Fn cb) {
+    if (!mod_id || !mod_id[0]) return;
+    const std::string key = ToLowerAscii(mod_id);
+    std::lock_guard<std::mutex> lock(g_present_cb_mtx);
+    for (auto it = g_present_cbs.begin(); it != g_present_cbs.end(); ) {
+        if (it->first == key) it = g_present_cbs.erase(it);
+        else ++it;
+    }
+    if (cb) {
+        g_present_cbs.emplace_back(key, cb);
+    }
+    g_present_cb_count.store(static_cast<int>(g_present_cbs.size()), std::memory_order_release);
+}
+
 void LoadPluginIfPresentLocked(const ModEntry& m, const std::string& exe_dir) {
     const std::string key = ToLowerAscii(m.id);
     if (g_plugins.find(key) != g_plugins.end()) return;
@@ -141,6 +158,7 @@ void LoadPluginIfPresentLocked(const ModEntry& m, const std::string& exe_dir) {
     p->api.log_info = &Host_LogInfo;
     p->api.log_warn = &Host_LogWarn;
     p->api.log_error = &Host_LogError;
+    p->api.register_present_callback = &Host_RegisterPresentCallback;
 
     if (p->init_fn) {
         p->initialized = (p->init_fn(&p->api) != 0);
@@ -1144,6 +1162,25 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
         }
 
         if (!g_panel_open.load()) {
+            if (g_present_cb_count.load(std::memory_order_acquire) > 0 && g_dev && g_ctx) {
+                DXGI_SWAP_CHAIN_DESC sd{};
+                int w = 0, h = 0;
+                if (SUCCEEDED(sc->GetDesc(&sd))) {
+                    w = static_cast<int>(sd.BufferDesc.Width);
+                    h = static_cast<int>(sd.BufferDesc.Height);
+                }
+                std::vector<YsXMod_Present_Fn> cbs;
+                {
+                    std::lock_guard<std::mutex> lock(g_present_cb_mtx);
+                    cbs.reserve(g_present_cbs.size());
+                    for (const auto& kv : g_present_cbs) {
+                        if (kv.second) cbs.push_back(kv.second);
+                    }
+                }
+                for (auto fn : cbs) {
+                    fn(sc, g_dev, g_ctx, w, h);
+                }
+            }
             return g_orig_Present(sc, sync, flags);
         }
 

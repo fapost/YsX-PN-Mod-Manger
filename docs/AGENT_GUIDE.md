@@ -54,6 +54,7 @@
 - `plugins/`：各 MOD 的独立插件源码
   - `one_hit_999999/plugin.cpp`：实时 999999 伤害开关
   - `dana_karja/plugin.cpp`：丹娜外观资源自检 + 卡嘉/丹娜斧头挂点每帧实时栈矩阵偏移
+  - `exp_hud/plugin.cpp`：`AddExp` Hook 与实时经验显示插件
 - `scripts/`：构建、体检、文本打包、逆向扫描、发布脚本（注意：**`.ps1` 含中文时必须 UTF-8 BOM 或保持纯 ASCII**）
 - `docs/`：本文件及分析文档；`_cn_work/PROGRESS.md` 为最新总进度；`_cn_work/model_inspect/` 为逆向转储文本
 
@@ -66,8 +67,8 @@
 ### A. 汉化与 VFS 核心（`src/lang_hooks.cpp`）
 - **语言枚举/白名单/下拉框**：独立 `enum = 7`（`"Chinese"`），仅挂钩文本语言站点，不动 `voice_language`。
 - **`Localizer` 扩容**：`[7][914]` → `[8][916]`；语言后缀指针表 `7` → `8`（修复帮助页 `0xC0000005` 崩溃）。
-- **VFS 旁路覆盖**：挂钩 `vfs_open` 与 `FileStream::Open`（参考 `0x140831290`），启动时预重定向字库到 `chs_mod/font/font_chs.*`。
-- **实时 UI/字幕翻译**：挂钩 `fdk::ui::Text::SetText`（参考 `0x1407DDA00`），`match_ytok` 支持 `Y0~Y9` 及裸 6 字符令牌。
+- **VFS 旁路覆盖**：挂钩 `vfs_open` 与 `FileStream::Open`（参考 `0x140831290`），启动时预重定向字库到 `YsX PN Mod/mods/zh_cn/font/font_chs.*`。
+- **实时 UI/字幕翻译（数据驱动）**：挂钩 `fdk::ui::Text::SetText`（参考 `0x1407DDA00`），启动时依次加载 `zh_tokens.bin` 与外部纯文本规则表 **`ui_rules.tsv`**（支持 `EXACT` 精确匹配、`TEMPLATE` 动态前后缀模板、`REPLACE` 高优先级子串覆盖）。以后新增/修改短英文按钮、成就弹窗模板或传送确认句，只需编辑 `YsX PN Mod\mods\zh_cn\ui_rules.tsv`，无需重新编译 `winmm.dll`。
 
 ### B. MOD 管理器与控制层（`src/mod_manager.cpp`）
 | 功能 | 入口 / 参考 RVA | AOB / 导入符号 | 关键行为 |
@@ -112,7 +113,10 @@
 7. **PowerShell 5.1 编码坑**：
    - 无 BOM UTF-8 的 `.ps1` 文件若包含中文引号或中文字符，PowerShell 5.1 会按 GBK 解析并报语法错误。构建脚本统一保持纯 ASCII（或 UTF-8 with BOM）。
    - Python 输出日文/特殊符号（如 `®`）到 PowerShell stdout 会触发 `UnicodeEncodeError: 'gbk'`，请在 Python 内直接以 `encoding="utf-8"` 写文件。
-8. **不要覆盖已有结论的假残留**：
+8. **不要用 `memset(patch, 0x90, sizeof(patch))` 覆写 `FF 25` 跳转指令的 `disp32`**：
+   - 在 `exp_hud` 的 `InstallAddExpHook()` 中，整块填 `0x90` 会把 `FF 25 00 00 00 00` 里的 `patch[2..5]` 改成 `0x90909090`，导致跳转到错误地址触发 `0xC0000005`。
+   - **正确做法**：先清零初始化 `patch`，保持 `patch[2..5] = 0x00`，仅对 `patch + 14` 之后的尾部填充 `0x90`。
+9. **不要覆盖已有结论的假残留**：
    - `t_help.tbl` 307 条假名为孤立堆字符串；`system.dat` 8 条排名文本在官方 CLE 里同样是日文；`movie_sc/webm/ed.webm` 是日文字幕不挂载；`ui_menu_common_1.dds` / `ui_ship_etc.dds` / `ui_item_get.dds` 因 UV 差异已撤下。
 
 ---

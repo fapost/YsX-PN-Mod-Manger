@@ -1371,8 +1371,16 @@ bool InstallLanguageHooks() {
             0, r_ui_settext)) {
         using UiSetTextFn = void (*)(void* self, const char* text);
         static UiSetTextFn g_orig_ui_settext = nullptr;
+        struct UiTemplateRule {
+            std::string prefix;
+            std::string suffix;
+            std::string dst_prefix;
+            std::string dst_suffix;
+        };
         static std::unordered_map<uint64_t, std::string> g_zh_tokens;
         static std::vector<std::pair<std::string, std::string>> g_jp_ui_map;
+        static std::unordered_map<std::string, std::string> g_ui_exact;
+        static std::vector<UiTemplateRule> g_ui_templates;
         static volatile LONG g_tr_log_count = 0;
 
         auto pack6 = [](const char* p) -> uint64_t {
@@ -1454,6 +1462,85 @@ bool InstallLanguageHooks() {
                 } else {
                     LogWarn("HOOK", "E232", "YsX PN Mod\\zh_tokens.bin not found; token replacement skipped.");
                 }
+
+                // 加载外部数据驱动规则文件 ui_rules.tsv（EXACT / TEMPLATE / REPLACE）
+                char rule_rel[MAX_PATH]{};
+                char rule_path[MAX_PATH]{};
+                if (ResolveChsAssetPath(exe_dir, "ui_rules.tsv", rule_rel, sizeof(rule_rel))) {
+                    std::snprintf(rule_path, sizeof(rule_path), "%s%s", exe_dir, rule_rel);
+                    HANDLE hr = CreateFileA(rule_path, GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+                    if (hr != INVALID_HANDLE_VALUE) {
+                        LARGE_INTEGER rli{};
+                        if (GetFileSizeEx(hr, &rli) && rli.QuadPart > 0 && rli.QuadPart < 16LL * 1024 * 1024) {
+                            std::string rbuf(static_cast<size_t>(rli.QuadPart), '\0');
+                            DWORD rgot = 0;
+                            if (ReadFile(hr, &rbuf[0], static_cast<DWORD>(rbuf.size()), &rgot, nullptr) && rgot == rbuf.size()) {
+                                auto unescape_nl = [](std::string s) -> std::string {
+                                    size_t p = 0;
+                                    while ((p = s.find("\\n", p)) != std::string::npos) {
+                                        s.replace(p, 2, "\n");
+                                        ++p;
+                                    }
+                                    return s;
+                                };
+                                std::vector<std::pair<std::string, std::string>> high_prio_replaces;
+                                size_t line_start = 0;
+                                // Skip UTF-8 BOM if present
+                                if (rbuf.size() >= 3 && static_cast<unsigned char>(rbuf[0]) == 0xEF &&
+                                    static_cast<unsigned char>(rbuf[1]) == 0xBB &&
+                                    static_cast<unsigned char>(rbuf[2]) == 0xBF) {
+                                    line_start = 3;
+                                }
+                                while (line_start < rbuf.size()) {
+                                    size_t line_end = rbuf.find('\n', line_start);
+                                    if (line_end == std::string::npos) line_end = rbuf.size();
+                                    size_t raw_end = line_end;
+                                    if (raw_end > line_start && rbuf[raw_end - 1] == '\r') --raw_end;
+                                    std::string line = rbuf.substr(line_start, raw_end - line_start);
+                                    line_start = (line_end < rbuf.size()) ? (line_end + 1) : rbuf.size();
+                                    if (line.empty() || line[0] == '#') continue;
+
+                                    std::vector<std::string> cols;
+                                    size_t cstart = 0;
+                                    while (true) {
+                                        size_t tab = line.find('\t', cstart);
+                                        if (tab == std::string::npos) {
+                                            cols.push_back(line.substr(cstart));
+                                            break;
+                                        }
+                                        cols.push_back(line.substr(cstart, tab - cstart));
+                                        cstart = tab + 1;
+                                    }
+                                    if (cols[0] == "EXACT" && cols.size() >= 3 && !cols[1].empty()) {
+                                        g_ui_exact[unescape_nl(cols[1])] = unescape_nl(cols[2]);
+                                    } else if (cols[0] == "TEMPLATE" && cols.size() >= 5 &&
+                                               (!cols[1].empty() || !cols[2].empty())) {
+                                        UiTemplateRule tr;
+                                        tr.prefix = unescape_nl(cols[1]);
+                                        tr.suffix = unescape_nl(cols[2]);
+                                        tr.dst_prefix = unescape_nl(cols[3]);
+                                        tr.dst_suffix = unescape_nl(cols[4]);
+                                        g_ui_templates.push_back(std::move(tr));
+                                    } else if (cols[0] == "REPLACE" && cols.size() >= 3 && !cols[1].empty()) {
+                                        high_prio_replaces.emplace_back(unescape_nl(cols[1]), unescape_nl(cols[2]));
+                                    }
+                                }
+                                if (!high_prio_replaces.empty()) {
+                                    g_jp_ui_map.insert(g_jp_ui_map.begin(),
+                                                       high_prio_replaces.begin(),
+                                                       high_prio_replaces.end());
+                                }
+                                char rmsg[180]{};
+                                std::snprintf(rmsg, sizeof(rmsg),
+                                              "Loaded ui_rules.tsv: exact=%zu, templates=%zu, replace=%zu",
+                                              g_ui_exact.size(), g_ui_templates.size(), high_prio_replaces.size());
+                                LogInfo("HOOK", "UI_RULES_LOADED", rmsg);
+                            }
+                        }
+                        CloseHandle(hr);
+                    }
+                }
             }
         }
 
@@ -1504,9 +1591,42 @@ bool InstallLanguageHooks() {
             const bool is_zh = (g_lang_obj &&
                 IsReadable(static_cast<uint8_t*>(g_lang_obj) + 0x0C, 4) &&
                 *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(g_lang_obj) + 0x0C) == kLangEnumChinese);
-            if (!is_zh || (g_zh_tokens.empty() && g_jp_ui_map.empty())) {
+            if (!is_zh || (g_zh_tokens.empty() && g_jp_ui_map.empty() && g_ui_exact.empty() && g_ui_templates.empty())) {
                 g_orig_ui_settext(self, text);
                 return;
+            }
+
+            size_t len = mon_len;
+
+            // 1. 外部 ui_rules.tsv：EXACT 精确匹配（O(1)，支持任意长度与纯 ASCII）
+            if (!g_ui_exact.empty()) {
+                thread_local std::string key_buf;
+                key_buf.assign(text, len);
+                auto eit = g_ui_exact.find(key_buf);
+                if (eit != g_ui_exact.end()) {
+                    g_orig_ui_settext(self, eit->second.c_str());
+                    return;
+                }
+            }
+
+            // 2. 外部 ui_rules.tsv：TEMPLATE 前后缀动态模板匹配
+            if (!g_ui_templates.empty()) {
+                for (const auto& tr : g_ui_templates) {
+                    const size_t pl = tr.prefix.size();
+                    const size_t sl = tr.suffix.size();
+                    if (len >= pl + sl &&
+                        (pl == 0 || std::memcmp(text, tr.prefix.data(), pl) == 0) &&
+                        (sl == 0 || std::memcmp(text + len - sl, tr.suffix.data(), sl) == 0)) {
+                        thread_local std::string tpl_out;
+                        tpl_out.clear();
+                        tpl_out.reserve(tr.dst_prefix.size() + (len - pl - sl) + tr.dst_suffix.size());
+                        tpl_out.append(tr.dst_prefix);
+                        tpl_out.append(text + pl, len - pl - sl);
+                        tpl_out.append(tr.dst_suffix);
+                        g_orig_ui_settext(self, tpl_out.c_str());
+                        return;
+                    }
+                }
             }
 
             auto is_alnum_ascii = [](char c) {
@@ -1531,7 +1651,6 @@ bool InstallLanguageHooks() {
             // 快速扫描：检查是否含 Y[0-9][0-9A-Z]{4}X* 占位符（含裸 6 位人名令牌如 Y00GH7）或非 ASCII 字节
             bool has_y0 = false;
             bool has_non_ascii = false;
-            size_t len = mon_len;
             for (size_t i = 0; i < len; ++i) {
                 const unsigned char ch = static_cast<unsigned char>(text[i]);
                 if (ch >= 0x80) {

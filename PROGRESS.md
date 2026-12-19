@@ -1,8 +1,8 @@
 # 《伊苏X：诺曼荣光》简体中文汉化 & MOD 管理器 进度文档
 
-> 更新时间：2026-12-19 02:35 (JST)
+> 更新时间：2026-12-19 18:45 (JST)
 > 工作区：`<GAME_ROOT>\_cn_work\`
-> 运行时目录：`<GAME_ROOT>\chs_mod\`
+> 运行时目录：`<GAME_ROOT>\YsX PN Mod\`
 
 ## 一、核心约束（Hard Locks）
 - **零覆盖原则**：严禁修改原版 `ysx_pn.exe`、`*.p3a`、`movie*`、`multilanguage\` 或《伊苏8》目录文件。
@@ -15,10 +15,15 @@
 
 ## 二、已完成并实机验证的功能
 
-### 1. 宿主 + 插件 DLL 架构
+### 1. 宿主 + 插件 DLL 架构 & 数据驱动 UI 规则引擎
 - **共享 C ABI 头文件**：`_cn_work\src\chs_mod_plugin.h`（`YSX_MOD_PLUGIN_API_VERSION = 1u`，宿主提供 `scan_text` / `alloc_near_exec` / `log_info` / `log_warn` / `log_error`）。
-- **通用加载器**：`_cn_work\src\mod_manager.cpp`（扫描 `chs_mod\mods\<id>\plugin.dll`，生命周期接口：`YsXMod_Init` / `YsXMod_OnToggle` / `YsXMod_Shutdown`）。
-- **纯 ASCII 编译部署脚本**：`_cn_work\scripts\build_plugins_and_winmm.ps1`（规避 PowerShell 5.1 无 BOM UTF-8 中文引号解析报错），一键编译部署 `winmm.dll`、`one_hit_999999\plugin.dll`、`dana_karja\plugin.dll`。
+- **通用加载器**：`_cn_work\src\mod_manager.cpp`（扫描 `YsX PN Mod\mods\<id>\plugin.dll`，生命周期接口：`YsXMod_Init` / `YsXMod_OnToggle` / `YsXMod_Shutdown`）。
+- **纯 ASCII 编译部署脚本**：`scripts\build_plugins_and_winmm.ps1`（规避 PowerShell 5.1 无 BOM UTF-8 中文引号解析报错），一键编译部署 `winmm.dll`、`one_hit_999999\plugin.dll`、`dana_karja\plugin.dll`、`exp_hud\plugin.dll`。
+- **数据驱动 `ui_rules.tsv` 规则引擎（`src\lang_hooks.cpp`，✅ 实机日志验证）**：
+  - 彻底移除硬编码的 `Yes`/`No`/`Retry`/`Load`/`Go to ` 判断，启动时加载 `YsX PN Mod\mods\zh_cn\ui_rules.tsv`。
+  - 支持三种规则：`EXACT`（O(1) 精确匹配，不限长度、支持纯 ASCII）、`TEMPLATE`（动态前后缀模板匹配）、`REPLACE`（高优先级子串覆盖，优先级高于 `zh_tokens.bin`）。
+  - 实机日志验证：`[UI_RULES_LOADED] Loaded ui_rules.tsv: exact=8, templates=10, replace=11`，`[ZHTK_LOADED] tokens=85454, jp_ui=418`，0 `[ERROR]` / 0 `[WARN]`。
+  - 已覆盖：死亡重试 4 项（`Retry`、`Load`、`Weaken Enemies and Retry`、`Return to Title Screen`）、快速传送确认（`<C1>Go to ...?</C>`）、成就弹窗半中半日 + 双引号、技能按键碎片、`All discoverables in area found!`、`<C2>New skill</C> devised!`。
 
 ### 2. 已上线插件
 - **`one_hit_999999\plugin.dll`**（153,600 B）
@@ -29,6 +34,9 @@
   - 静态烤死偏移版 `equ0100.mdl` 已安全移至 `_cn_work\backup\equ0100.mdl`；冗余测试文件（`equ0199.*`、mod 目录下的 `t_costume.tbl`）已清理。
   - 通过 **`AttachChildModel` 双探针 + `SyncOneAttachment` 栈矩阵 Hook** 实现卡嘉/丹娜武器挂点实时偏移（`{0.055f, 0.020f, 0.000f}`）与 `YsXMod_OnToggle(int enabled)` 瞬时开关（零堆内存写入、不会被动画覆写、不误伤亚特鲁、切场景/回标题安全）。
   - 实机日志确认：`[SYNC_HIT] pnode=0000036B16ECFA40 child=0000036B16FC7080 wpos=(-0.1290,6.0016,6.3633)->(-0.1902,5.9819,6.3657)`。
+- **`exp_hud\plugin.dll`**（✅ 实机验证无崩溃）
+  - 挂钩 `AddExp`（`RVA 0x330C30`）采集经验变动样本与实时经验显示。
+  - 修复 `InstallAddExpHook()` 中 `std::memset(patch, 0x90, sizeof(patch))` 覆写 `FF 25` 的 `disp32` 字节（`patch[2..5]`）导致的 `0xC0000005` 崩溃，改为清零初始化且仅对 `patch + 14` 之后填充 `0x90`。
 
 ### 3. `F8` MOD 管理器界面与输入/暂停控制（✅ 实机验证完美）
 - **界面**：默认完全隐藏（无右上角胶囊）；默认居中、标题栏右侧带 `关闭 [F8]`、按住标题栏拖拽并限制在窗口内。
