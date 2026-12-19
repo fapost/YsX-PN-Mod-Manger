@@ -1,0 +1,27 @@
+﻿# Build outputs
+build/
+*.dll
+*.lib
+*.exp
+*.obj
+*.pdb
+*.exe
+
+# Game assets & localization mods
+chs_mod/
+YsX PN Mod/
+*.p3a
+*.tbl
+*.dat
+*.mdl
+*.dds
+*.fnt
+*.bin
+*.yaml
+*.webm
+*.zip
+
+# IDE / OS
+.vs/
+.vscode/
+Thumbs.db

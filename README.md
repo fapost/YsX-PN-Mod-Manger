@@ -1,0 +1,100 @@
+# YsX PN Mod Manager
+
+面向 *Ys X: Proud Nordics*（Steam / NIS America 版）的**零覆盖侧载宿主 + 模块化 MOD 管理器**。
+
+通过 `winmm.dll` 代理注入与 `YsX PN Mod\mods\<id>\` 目录结构，在不修改 `ysx_pn.exe`、`*.p3a` 或任何原版游戏文件的前提下，提供散文件覆盖、运行时 AOB Hook、`F8` DX11 可视化开关面板以及插件 API（遵循 **1 MOD = 1 可选 `plugin.dll`** 架构）。
+
+> **声明**：本仓库**仅包含纯源码、构建脚本与技术文档**，不包含任何游戏原始资产、二进制文件或汉化包。
+
+---
+
+## 目录结构
+
+```text
+YsX-PN-Mod-Manger/
+├── src/
+│   ├── winmm_proxy.cpp       # winmm.dll 侧载入口与 23 个系统导出转发
+│   ├── winmm.def             # 导出符号定义
+│   ├── aob_scanner.cpp       # 严格唯一特征码扫描（仅命中 1 次时生效）与日志
+│   ├── chs_mod_core.h        # 宿主核心接口（路径统一指向 YsX PN Mod\）
+│   ├── chs_mod_plugin.h      # 插件 API 定义（YsXModHostAPI v1）
+│   ├── mod_manager.cpp       # MOD 发现、mods.cfg、F8 DX11 面板、暂停/输入拦截、IAT Hook
+│   ├── lang_hooks.cpp        # 独立语言槽位（enum=7）、VFS 散文件覆盖与 SetText 实时替换框架
+│   └── vfs_overlay.cpp       # 文件打开监测（CreateFileW/A、UCRT/MSVCP stdio）
+├── plugins/
+│   ├── dana_karja/           # 示例插件：模型替换 + 每帧栈矩阵挂点微调
+│   └── one_hit_999999/       # 示例插件：运行时动态秒杀（F8 实时热开关）
+├── scripts/
+│   └── build_plugins_and_winmm.ps1  # 编译并部署宿主与插件 DLL
+├── docs/
+│   └── AGENT_GUIDE.md        # Hook 地址、AOB、结构体偏移与避坑指南
+└── PROGRESS.md               # 开发进度记录
+```
+
+运行时的游戏目录布局：
+
+```text
+<游戏根目录>/
+├── winmm.dll
+└── YsX PN Mod/
+    ├── logs/                 # 运行日志（chs_mod.log）
+    ├── mods.cfg              # 各 MOD 开关配置（1=启用，0=关闭）
+    └── mods/
+        ├── <mod_id>/
+        │   ├── mod.ini       # 名称（name=）与描述（desc=）
+        │   ├── plugin.dll    # 可选：动态 Hook 插件
+        │   └── override/     # 可选：按游戏相对路径组织的覆盖资源
+        ├── dana_karja/
+        └── one_hit_999999/
+```
+
+---
+
+## 目前已打通的能力
+
+- **零覆盖侧载宿主 (`winmm.dll`)**
+  - 完整转发 `WINMM.dll` 的 23 个导入符号（兼容 `ysx_pn.exe`、`EOSSDK-Win64-Shipping.dll` 与 `SDL2.dll`）。
+  - 严格唯一 AOB 扫描：特征码命中数不为 `1` 时自动跳过对应模块并写日志，避免版本变动导致崩溃。
+- **VFS 散文件覆盖与资源路由**
+  - 挂钩 `FileStream::Open`，按 `mods.cfg` 顺序优先从已启用 MOD 的 `override/` 目录读取本地散文件，并支持语言目录前缀回退（如 `table_eng\` → `table\`、`script_eng\` → `script\`、`ui_eng\` → `ui\`）。
+- **独立语言槽位与实时文本 Hook 框架**
+  - 运行时扩展游戏语言枚举（新增独立 `enum=7` `"Chinese"`）并扩容 `Localizer`（`[7][914]` → `[8][916]`）。
+  - 支持外部字库/YAML 重定向与 `fdk::ui::Text::SetText` 实时词表替换（本仓库不含任何汉化资源文件；运行时若放入 `YsX PN Mod\mods\zh_cn\` 即可作为独立 MOD 启用或关闭）。
+- **`F8` DX11 MOD 管理器面板**
+  - 进程内绘制悬浮面板：支持按住标题栏拖动、描述自动换行与按行动态算高、显示已启用计数与重启提示、一键打开 `mods/` 目录。
+  - **真冻结帧暂停**：打开面板时抓取后备缓冲快照（`frozen_back`）并以 60Hz VSync 持续重绘覆盖层，彻底冻结游戏画面。
+  - **完整输入与时钟隔离**：通过 `WndProc` + `USER32.dll!GetRawInputBuffer` IAT Hook 拦截鼠标/滚轮/原始输入；通过 `KERNEL32.dll!QueryPerformanceCounter` IAT Hook 补偿暂停期间流逝时间（带自旋防死锁保护）。
+  - **安全返回标题**：面板内置「回标题界面」二次确认按钮，通过引擎原生 `"ToTitle"` 流程返回。
+- **插件化热插拔 API (`YsXModHostAPI`)**
+  - 向每个 `plugin.dll` 提供 `scan_text`、`alloc_near_exec`、统一日志与 `YsXMod_OnToggle(int enabled)` 实时开关回调。
+  - **`dana_karja`**：演示跨作模型替换 + `AttachChildModel` 双探测识别骨骼（区分卡嘉/达娜与亚特鲁）+ `SyncOneAttachment` 每帧仅修改**栈上矩阵副本**微调武器挂点，零堆写入、无场景重载指针失效问题。
+  - **`one_hit_999999`**：演示不改任何游戏数值表的纯运行时秒杀插件，支持 `F8` 内实时开关。
+- **热路径低开销**
+  - `QueryPerformanceCounter` Hook 与挂点追踪全部采用无锁 `std::atomic`，已移除每帧 `VirtualQuery`，启动期以外几乎无额外系统调用开销。
+
+---
+
+## 还能做什么（尚未实现）
+
+以下方向在当前架构基础上具备可行性，但尚未实际开发：
+
+- **完全独立的自定义角色与物理/动作**：脱离原人物动作绑定，为自定义模型接入独立动作状态机、衣物/发丝物理节点与专属挂点逻辑。
+- **新剧情、任务与独立大关/地图**：基于脚本（`.dat`）与场景加载链路编写独立支线、事件或导入新地图关卡。
+- **原版不存在的新系统玩法**：例如跟随宠物、召唤单位等全新实体与 AI 行为插件。
+- **双人游玩 / 联机原型**：将亚特鲁与卡嘉拆分为独立可操控角色，并补齐输入路由、镜头与状态同步层。
+- **更多 `1 MOD = 1 plugin.dll` 功能插件**：如自由视角/拍照模式、帧率与渲染微调、自定义音效/UI 插件等。
+- **工程化与发布流程优化**：将构建脚本中的本机绝对路径参数化，补充 CMake / GitHub Actions 自动构建与 Release 打包。
+
+---
+
+## 编译说明
+
+1. 安装 Visual Studio（MSVC x64 工具链）。
+2. 将 `scripts/build_plugins_and_winmm.ps1` 第 2–3 行中的路径改为你的本地游戏与编译脚本目录。
+3. 关闭游戏后运行：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File ".\scripts\build_plugins_and_winmm.ps1"
+   ```
+   编译产物会部署为 `<游戏根目录>\winmm.dll` 以及 `<游戏根目录>\YsX PN Mod\mods\<id>\plugin.dll`。
+
+> 详细 Hook 地址、特征码、结构体偏移与已知避坑事项请参见 [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md)。
