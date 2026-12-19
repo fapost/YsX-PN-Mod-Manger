@@ -59,23 +59,28 @@ std::string WideToUtf8(const wchar_t* ws) {
     return out;
 }
 
+constexpr int kMaxVfsSamples = 50;
+
+inline bool NeedMoreSamples() {
+    return g_sample_count.load(std::memory_order_relaxed) < kMaxVfsSamples;
+}
+
 void RecordCall(const char* api, const std::string& utf8_path) {
-    if (utf8_path.empty()) return;
+    if (!NeedMoreSamples() || utf8_path.empty()) return;
     std::lock_guard<std::mutex> lock(g_seen_mutex);
+    if (g_sample_count.load(std::memory_order_relaxed) >= kMaxVfsSamples) return;
     const std::string key = std::string(api) + ":" + utf8_path;
     if (g_seen_paths.insert(key).second) {
-        if (g_sample_count.load() < 50) {
-            ++g_sample_count;
-            LogInfo("VFS", api, utf8_path);
-        }
+        g_sample_count.fetch_add(1, std::memory_order_relaxed);
+        LogInfo("VFS", api, utf8_path);
     }
 }
 
 HANDLE WINAPI Hook_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
                                DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
-    ++g_cnt_cfw;
-    if (lpFileName) RecordCall("CFW", WideToUtf8(lpFileName));
+    g_cnt_cfw.fetch_add(1, std::memory_order_relaxed);
+    if (lpFileName && NeedMoreSamples()) RecordCall("CFW", WideToUtf8(lpFileName));
     return g_orig_CreateFileW(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
                               dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 }
@@ -83,85 +88,46 @@ HANDLE WINAPI Hook_CreateFileW(LPCWSTR lpFileName, DWORD dwDesiredAccess, DWORD 
 HANDLE WINAPI Hook_CreateFileA(LPCSTR lpFileName, DWORD dwDesiredAccess, DWORD dwShareMode,
                                LPSECURITY_ATTRIBUTES lpSecurityAttributes, DWORD dwCreationDisposition,
                                DWORD dwFlagsAndAttributes, HANDLE hTemplateFile) {
-    ++g_cnt_cfa;
-    if (lpFileName) RecordCall("CFA", lpFileName);
+    g_cnt_cfa.fetch_add(1, std::memory_order_relaxed);
+    if (lpFileName && NeedMoreSamples()) RecordCall("CFA", lpFileName);
     return g_orig_CreateFileA(lpFileName, dwDesiredAccess, dwShareMode, lpSecurityAttributes,
                               dwCreationDisposition, dwFlagsAndAttributes, hTemplateFile);
 }
 
 FILE* __cdecl Hook_fopen(const char* filename, const char* mode) {
-    ++g_cnt_fopen;
-    if (filename) RecordCall("FOPEN", filename);
+    g_cnt_fopen.fetch_add(1, std::memory_order_relaxed);
+    if (filename && NeedMoreSamples()) RecordCall("FOPEN", filename);
     return g_orig_fopen(filename, mode);
 }
 
 FILE* __cdecl Hook_wfopen(const wchar_t* filename, const wchar_t* mode) {
-    ++g_cnt_wfopen;
-    if (filename) RecordCall("WFOPEN", WideToUtf8(filename));
+    g_cnt_wfopen.fetch_add(1, std::memory_order_relaxed);
+    if (filename && NeedMoreSamples()) RecordCall("WFOPEN", WideToUtf8(filename));
     return g_orig_wfopen(filename, mode);
 }
 
 errno_t __cdecl Hook_fopen_s(FILE** stream, const char* filename, const char* mode) {
-    ++g_cnt_fopen_s;
-    if (filename) RecordCall("FOPEN_S", filename);
+    g_cnt_fopen_s.fetch_add(1, std::memory_order_relaxed);
+    if (filename && NeedMoreSamples()) RecordCall("FOPEN_S", filename);
     return g_orig_fopen_s(stream, filename, mode);
 }
 
 FILE* __cdecl Hook_wfsopen(const wchar_t* filename, const wchar_t* mode, int shflag) {
-    ++g_cnt_wfsopen;
-    if (filename) RecordCall("WFSOPEN", WideToUtf8(filename));
+    g_cnt_wfsopen.fetch_add(1, std::memory_order_relaxed);
+    if (filename && NeedMoreSamples()) RecordCall("WFSOPEN", WideToUtf8(filename));
     return g_orig_wfsopen(filename, mode, shflag);
 }
 
 FILE* __cdecl Hook_Msvcp_fsopen(const char* filename, const char* mode, int shflag) {
-    ++g_cnt_msvcp;
-    if (filename) RecordCall("MSVCP_FSOPEN", filename);
+    g_cnt_msvcp.fetch_add(1, std::memory_order_relaxed);
+    if (filename && NeedMoreSamples()) RecordCall("MSVCP_FSOPEN", filename);
     return g_msvcp_orig_fsopen(filename, mode, shflag);
 }
 
 FILE* __cdecl Hook_Msvcp_wfsopen(const wchar_t* filename, const wchar_t* mode, int shflag) {
-    ++g_cnt_msvcp;
-    if (filename) RecordCall("MSVCP_WFSOPEN", WideToUtf8(filename));
+    g_cnt_msvcp.fetch_add(1, std::memory_order_relaxed);
+    if (filename && NeedMoreSamples()) RecordCall("MSVCP_WFSOPEN", WideToUtf8(filename));
     return g_msvcp_orig_wfsopen(filename, mode, shflag);
-}
-
-bool PatchIatEntry(HMODULE mod, const char* target_dll, const char* func_name,
-                   void* hook_fn, void** out_orig) {
-    if (!mod) return false;
-    auto base = reinterpret_cast<uintptr_t>(mod);
-    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-
-    const auto& imp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!imp_dir.VirtualAddress || !imp_dir.Size) return false;
-
-    auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + imp_dir.VirtualAddress);
-    for (; imp->Name; ++imp) {
-        const char* dll_name = reinterpret_cast<const char*>(base + imp->Name);
-        if (_stricmp(dll_name, target_dll) != 0) continue;
-
-        auto* orig_thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(
-            base + (imp->OriginalFirstThunk ? imp->OriginalFirstThunk : imp->FirstThunk));
-        auto* iat_thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
-
-        for (; orig_thunk->u1.AddressOfData; ++orig_thunk, ++iat_thunk) {
-            if (IMAGE_SNAP_BY_ORDINAL(orig_thunk->u1.Ordinal)) continue;
-            auto* by_name = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + orig_thunk->u1.AddressOfData);
-            if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), func_name) != 0) continue;
-
-            DWORD old_prot = 0;
-            void** slot = reinterpret_cast<void**>(&iat_thunk->u1.Function);
-            if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) return false;
-            *out_orig = *slot;
-            *slot = hook_fn;
-            DWORD dummy = 0;
-            VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
-            return true;
-        }
-    }
-    return false;
 }
 
 } // namespace

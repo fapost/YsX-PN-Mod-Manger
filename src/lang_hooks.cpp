@@ -473,113 +473,16 @@ bool InstallLanguageHooks() {
             p_ok &= PatchImm8("localizer_outer_cmp7.7to8", r_loc_outer7.address, 7, 8);
         }
 
-        // 在 settings.yaml text_language 解析调用点 (0x14084EAB1) 挂轻量诊断日志，实锤入参和返回值
-        AobResult r_parse_call{};
-        if (CheckUniqueTarget(
-                "text_lang_parse_call",
-                "48 8D 94 24 A0 00 00 00 48 8D 4C 24 60 E8 ?? ?? ?? ?? 41 8B D4 38 94 24 A4 00 00 00",
-                13, r_parse_call)) {
-            struct StringView {
-                const char* ptr;
-                size_t len;
-            };
-            struct OptInt {
-                int32_t val;
-                uint8_t has_val;
-                uint8_t pad[3];
-            };
-            using ParseFn = OptInt* (*)(const StringView* sv, OptInt* out);
-            static ParseFn g_orig_parse = nullptr;
-
-            int32_t rel = 0;
-            std::memcpy(&rel, reinterpret_cast<const void*>(r_parse_call.address + 1), 4);
-            g_orig_parse = reinterpret_cast<ParseFn>(r_parse_call.address + 5 + rel);
-
-            static const auto LoggedParse = [](const StringView* sv, OptInt* out) -> OptInt* {
-                OptInt* res = g_orig_parse(sv, out);
-                char txt[64]{};
-                if (sv && IsReadable(sv, sizeof(*sv)) && sv->ptr && sv->len > 0) {
-                    const size_t n = (sv->len < sizeof(txt) - 1) ? sv->len : sizeof(txt) - 1;
-                    if (IsReadable(sv->ptr, n)) {
-                        std::memcpy(txt, sv->ptr, n);
-                        txt[n] = '\0';
-                    }
-                }
-                char msg[160]{};
-                std::snprintf(msg, sizeof(msg), "text_language parse: in=\"%s\" -> has=%u, val=%d",
-                              txt, (out && IsReadable(out, sizeof(*out))) ? out->has_val : 0u,
-                              (out && IsReadable(out, sizeof(*out))) ? out->val : -1);
-                LogInfo("HOOK", "LANG_PARSE", msg);
-                return res;
-            };
-
-            uint8_t* stub = static_cast<uint8_t*>(AllocNearModule(r_parse_call.address, 32));
-            if (stub) {
-                const uint64_t fn = reinterpret_cast<uint64_t>(static_cast<OptInt*(*)(const StringView*, OptInt*)>(LoggedParse));
-                size_t sp = 0;
-                stub[sp++] = 0x48; stub[sp++] = 0xB8; // mov rax, fn
-                std::memcpy(stub + sp, &fn, 8); sp += 8;
-                stub[sp++] = 0xFF; stub[sp++] = 0xE0; // jmp rax
-                DWORD old_p = 0;
-                VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old_p);
-                FlushInstructionCache(GetCurrentProcess(), stub, 32);
-                PatchDisp32("text_lang_parse_call.hook", r_parse_call.address + 1,
-                            r_parse_call.address + 5, reinterpret_cast<uintptr_t>(stub));
-            }
-        }
-
-        // 在紧随其后的 vtable setter (0x14084EAC8: mov rax,[rsi]; mov r8,[rax]; mov rcx,rsi; call r8) 抓 fn_rva 和 val
+        // 在紧随其后的 vtable setter (0x14084EAC8: mov rax,[rsi]; mov r8,[rax]; mov rcx,rsi; call r8) 捕获 g_lang_obj
         AobResult r_setter_call{};
         if (CheckUniqueTarget(
                 "text_lang_setter_call",
                 "0F 45 94 24 A0 00 00 00 48 8B 06 4C 8B 00 48 8B CE 41 FF D0 90",
                 8, r_setter_call)) {
             using SetterFn = void (*)(void*, int);
-            static volatile LONG g_watch_started = 0;
             static const auto LoggedSetter = [](void* self, int val, SetterFn target_fn) {
-                const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-                const auto rva = reinterpret_cast<uintptr_t>(target_fn) - base;
                 target_fn(self, val);
-                int32_t after = -999;
-                if (self && IsReadable(static_cast<uint8_t*>(self) + 0x0C, 4)) {
-                    after = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(self) + 0x0C);
-                }
-                char msg[192]{};
-                std::snprintf(msg, sizeof(msg),
-                              "text_language setter: this=%p, val=%d, after=%d, fn_rva=0x%llX",
-                              self, val, after, static_cast<unsigned long long>(rva));
-                LogInfo("HOOK", "LANG_SETTER", msg);
-
                 g_lang_obj = self;
-                if (self && InterlockedCompareExchange(&g_watch_started, 1, 0) == 0) {
-                    CreateThread(nullptr, 0, [](LPVOID param) -> DWORD {
-                        auto* obj = static_cast<uint8_t*>(param);
-                        int32_t last = -999;
-                        if (IsReadable(obj + 0x0C, 4)) {
-                            last = *reinterpret_cast<const volatile int32_t*>(obj + 0x0C);
-                        }
-                        char buf[128]{};
-                        std::snprintf(buf, sizeof(buf), "watch started on %p+0x0C, initial=%d", obj, last);
-                        LogInfo("HOOK", "LANG_WATCH", buf);
-                        const DWORD t0 = GetTickCount();
-                        while (GetTickCount() - t0 < 45000) {
-                            if (!IsReadable(obj + 0x0C, 4)) {
-                                LogInfo("HOOK", "LANG_WATCH", "watched address no longer readable; stopping.");
-                                break;
-                            }
-                            const int32_t cur = *reinterpret_cast<const volatile int32_t*>(obj + 0x0C);
-                            if (cur != last) {
-                                std::snprintf(buf, sizeof(buf),
-                                              "text_language CHANGED at +%lums: %d -> %d",
-                                              static_cast<unsigned long>(GetTickCount() - t0), last, cur);
-                                LogInfo("HOOK", "LANG_WATCH", buf);
-                                last = cur;
-                            }
-                            Sleep(1);
-                        }
-                        return 0;
-                    }, self, 0, nullptr);
-                }
             };
 
             uint8_t* stub = static_cast<uint8_t*>(AllocNearModule(r_setter_call.address, 32));
@@ -657,54 +560,6 @@ bool InstallLanguageHooks() {
 
         // 在通用 Setting<T>::set (0x1407EBD90: mov [rcx+0x0C], edx; ret) 挂 tail-jmp 调用者探针
         // 仅当 this == g_lang_obj 时记录 caller_rva 和 val，精准定位 UI 左右切换函数！
-        AobResult r_set_fn{};
-        if (CheckUniqueTarget(
-                "lang_setter_fn_0x7ebd90",
-                "89 51 0C C3 CC CC CC CC CC CC CC CC CC CC CC CC 40 53 48 83 EC 30 48 8B 05",
-                0, r_set_fn)) {
-            static const auto HookedGenericSet = [](void* self, int val) {
-                if (self && self == g_lang_obj) {
-                    const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
-                    const auto caller_rva = reinterpret_cast<uintptr_t>(_ReturnAddress()) - base;
-                    char msg[160]{};
-                    std::snprintf(msg, sizeof(msg),
-                                  "g_lang_obj set: val=%d, caller_rva=0x%llX",
-                                  val, static_cast<unsigned long long>(caller_rva));
-                    LogInfo("HOOK", "LANG_CALLER", msg);
-                }
-                *reinterpret_cast<int32_t*>(static_cast<uint8_t*>(self) + 0x0C) = val;
-            };
-
-            uint8_t* stub = static_cast<uint8_t*>(AllocNearModule(r_set_fn.address, 32));
-            if (stub) {
-                const uint64_t fn = reinterpret_cast<uint64_t>(
-                    static_cast<void(*)(void*, int)>(HookedGenericSet));
-                size_t sp = 0;
-                stub[sp++] = 0x48; stub[sp++] = 0xB8; // mov rax, fn
-                std::memcpy(stub + sp, &fn, 8); sp += 8;
-                stub[sp++] = 0xFF; stub[sp++] = 0xE0; // jmp rax
-                DWORD old_p = 0;
-                VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old_p);
-                FlushInstructionCache(GetCurrentProcess(), stub, 32);
-
-                DWORD site_prot = 0;
-                if (VirtualProtect(reinterpret_cast<void*>(r_set_fn.address), 5,
-                                   PAGE_EXECUTE_READWRITE, &site_prot)) {
-                    uint8_t jmp[5]{};
-                    jmp[0] = 0xE9; // jmp rel32 (tail-call preserves return address!)
-                    const int32_t rel = static_cast<int32_t>(
-                        reinterpret_cast<int64_t>(stub) -
-                        static_cast<int64_t>(r_set_fn.address + 5));
-                    std::memcpy(jmp + 1, &rel, 4);
-                    std::memcpy(reinterpret_cast<void*>(r_set_fn.address), jmp, 5);
-                    DWORD dummy = 0;
-                    VirtualProtect(reinterpret_cast<void*>(r_set_fn.address), 5, site_prot, &dummy);
-                    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(r_set_fn.address), 5);
-                    LogInfo("PATCH", "OK", "Patched lang_setter_fn_0x7ebd90 (jmp -> caller logger).");
-                }
-            }
-        }
-
         std::snprintf(info, sizeof(info),
                       "lang_enum_names patched to 8 entries (0..6 + 7=\"Chinese\") @ 0x%llX (result=%s).",
                       static_cast<unsigned long long>(new_begin), p_ok ? "OK" : "FAIL");
@@ -1077,37 +932,6 @@ bool InstallLanguageHooks() {
                 }
                 local_path[len] = '\0';
 
-                const bool is_mon_ext =
-                    ends_with_ci(local_path, ".dds") ||
-                    ends_with_ci(local_path, ".fnt") ||
-                    ends_with_ci(local_path, ".lay") ||
-                    ends_with_ci(local_path, ".tbl") ||
-                    ends_with_ci(local_path, ".dat") ||
-                    ends_with_ci(local_path, ".webm") ||
-                    ends_with_ci(local_path, ".json") ||
-                    ends_with_ci(local_path, ".yaml") ||
-                    contains_ci(local_path, "font") ||
-                    contains_ci(local_path, "prompts_") ||
-                    contains_ci(local_path, "image_");
-
-                if (is_mon_ext) {
-                    static SRWLOCK g_vfs_mon_lock = SRWLOCK_INIT;
-                    static std::unordered_set<std::string> g_seen_vfs;
-                    bool is_new = false;
-                    if (g_seen_vfs.size() < 2500) {
-                        AcquireSRWLockExclusive(&g_vfs_mon_lock);
-                        if (g_seen_vfs.size() < 2500) {
-                            is_new = g_seen_vfs.emplace(local_path).second;
-                        }
-                        ReleaseSRWLockExclusive(&g_vfs_mon_lock);
-                    }
-                    if (is_new) {
-                        char msg[320]{};
-                        std::snprintf(msg, sizeof(msg), "mode=%d path=\"%s\"", mode, local_path);
-                        LogInfo("VFS", "RES_MON", msg);
-                    }
-                }
-
                 const bool is_zh = (g_lang_obj &&
                     IsReadable(static_cast<uint8_t*>(g_lang_obj) + 0x0C, 4) &&
                     *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(g_lang_obj) + 0x0C) == kLangEnumChinese);
@@ -1132,7 +956,6 @@ bool InstallLanguageHooks() {
 
                 char rel_buf[MAX_PATH]{};
                 const char* rel_redir = nullptr;
-                bool is_explicit_redir = false;
                 const char* chs_sub = nullptr;
                 // 字体图集始终预重定向至包含简体中文字形的 font_chs/font_mes_chs，
                 // 避免从英文启动后在设置中热切中文时因不重载 VRAM 字库而出现 '?' 缺字。
@@ -1153,7 +976,6 @@ bool InstallLanguageHooks() {
                 }
                 if (chs_sub && ResolveChsAssetPath(ensure_exe_dir(), chs_sub, rel_buf, sizeof(rel_buf))) {
                     rel_redir = rel_buf;
-                    is_explicit_redir = true;
                 }
 
                 // 通用散文件覆盖：当 enum=7 (Chinese) 时，自动查 chs_mod\override\<game_rel_path>
@@ -1261,13 +1083,6 @@ bool InstallLanguageHooks() {
                                         if (wrapper && IsReadable(wrapper, 0x18)) {
                                             *reinterpret_cast<uint64_t*>(wrapper + 0x10) = fsz;
                                             *reinterpret_cast<int32_t*>(wrapper + 0x08) = mode;
-                                        }
-                                        static volatile LONG g_ovr_log_count = 0;
-                                        if (is_explicit_redir || InterlockedIncrement(&g_ovr_log_count) <= 200) {
-                                            char msg[512]{};
-                                            std::snprintf(msg, sizeof(msg), "\"%s\" -> \"%s\" (%llu bytes, OK!)",
-                                                          local_path, abs_redir, static_cast<unsigned long long>(fsz));
-                                            LogInfo("VFS", is_explicit_redir ? "REDIR_OK" : "OVERRIDE_OK", msg);
                                         }
                                         return 0;
                                     }
@@ -1381,7 +1196,6 @@ bool InstallLanguageHooks() {
         static std::vector<std::pair<std::string, std::string>> g_jp_ui_map;
         static std::unordered_map<std::string, std::string> g_ui_exact;
         static std::vector<UiTemplateRule> g_ui_templates;
-        static volatile LONG g_tr_log_count = 0;
 
         auto pack6 = [](const char* p) -> uint64_t {
             uint64_t k = 0;
@@ -1550,43 +1364,7 @@ bool InstallLanguageHooks() {
                 return;
             }
 
-            // 去重监测：记录所有传入 fdk::ui::Text::SetText 的唯一文本（含英文漂浮名牌如 Adol Christin）
-            size_t mon_len = 0;
-            bool has_alpha_or_cjk = false;
-            while (mon_len < 16384 && text[mon_len] != '\0') {
-                const unsigned char ch = static_cast<unsigned char>(text[mon_len]);
-                if (ch >= 0x80 || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
-                    has_alpha_or_cjk = true;
-                }
-                ++mon_len;
-            }
-            if (has_alpha_or_cjk && mon_len > 0) {
-                static SRWLOCK g_txt_mon_lock = SRWLOCK_INIT;
-                static std::unordered_set<std::string> g_seen_txt;
-                const size_t key_len = (mon_len < 160) ? mon_len : 160;
-                bool is_new = false;
-                if (g_seen_txt.size() < 2000) {
-                    AcquireSRWLockExclusive(&g_txt_mon_lock);
-                    if (g_seen_txt.size() < 2000) {
-                        is_new = g_seen_txt.emplace(text, key_len).second;
-                    }
-                    ReleaseSRWLockExclusive(&g_txt_mon_lock);
-                }
-                if (is_new) {
-                    char safe[280]{};
-                    size_t si = 0;
-                    for (size_t i = 0; i < mon_len && si < sizeof(safe) - 2; ++i) {
-                        const char c = text[i];
-                        if (c == '\n') { safe[si++] = '\\'; safe[si++] = 'n'; }
-                        else if (c == '\r') { continue; }
-                        else { safe[si++] = c; }
-                    }
-                    safe[si] = '\0';
-                    char msg[400]{};
-                    std::snprintf(msg, sizeof(msg), "len=%zu raw=\"%s\"", mon_len, safe);
-                    LogInfo("UI", "TEXT_MON", msg);
-                }
-            }
+            const size_t mon_len = strnlen(text, 16384);
 
             const bool is_zh = (g_lang_obj &&
                 IsReadable(static_cast<uint8_t*>(g_lang_obj) + 0x0C, 4) &&
@@ -1720,11 +1498,6 @@ bool InstallLanguageHooks() {
             }
 
             if (changed) {
-                if (InterlockedIncrement(&g_tr_log_count) <= 40) {
-                    char msg[260]{};
-                    std::snprintf(msg, sizeof(msg), "len=%zu->%zu sample=%.96s", len, out.size(), out.c_str());
-                    LogInfo("UI", "TEXT_TR", msg);
-                }
                 g_orig_ui_settext(self, out.c_str());
             } else {
                 g_orig_ui_settext(self, text);

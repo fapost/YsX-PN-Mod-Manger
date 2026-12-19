@@ -12,7 +12,6 @@
 namespace {
 
 HMODULE g_real_winmm = nullptr;
-std::atomic<bool> g_init_started{false};
 
 HMODULE EnsureRealWinmm() {
     if (g_real_winmm) {
@@ -31,12 +30,6 @@ HMODULE EnsureRealWinmm() {
 FARPROC ResolveWinmm(const char* name) {
     HMODULE mod = EnsureRealWinmm();
     return mod ? GetProcAddress(mod, name) : nullptr;
-}
-
-DWORD WINAPI InitThreadProc(LPVOID) {
-    Sleep(2000);
-    chs_mod::ReportVfsStatus();
-    return 0;
 }
 
 } // namespace
@@ -90,28 +83,25 @@ FORWARD_WINMM(joyGetDevCapsW, MMRESULT, (UINT_PTR uJoyID, LPJOYCAPSW pjc, UINT c
 
 } // extern "C"
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpvReserved) {
     if (ul_reason_for_call == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
         chs_mod::LogInfo("PROXY", "INIT", "winmm.dll sidecar loaded (target enum=7, \"Chinese\").");
         chs_mod::InitModManager();
-        chs_mod::InstallVfsLogger(); // 同步挂接 IAT，不漏掉启动最早打开的文件
-        chs_mod::ReportVfsStatus();
         // 同步执行 AOB 扩容补丁，确保 Localizer 在主线程初始化前已是 [8][916]
         if (!chs_mod::InstallLanguageHooks()) {
             chs_mod::LogWarn("PROXY", "E001", "One or more language hooks were skipped; see log above.");
         }
         chs_mod::StartModOverlay();
-        if (!g_init_started.exchange(true)) {
-            HANDLE th = CreateThread(nullptr, 0, InitThreadProc, nullptr, 0, nullptr);
-            if (th) {
-                CloseHandle(th);
-            }
-        }
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
-        if (g_real_winmm) {
-            FreeLibrary(g_real_winmm);
-            g_real_winmm = nullptr;
+        // 进程终止（lpvReserved != nullptr）时其他线程已被强杀且 d3d11 等 DLL 可能已卸载，
+        // 避免在 Loader Lock 中抢锁或调用 D3D11 Release() 导致退出崩溃；仅动态 FreeLibrary 时清理。
+        if (lpvReserved == nullptr) {
+            chs_mod::ShutdownModManager();
+            if (g_real_winmm) {
+                FreeLibrary(g_real_winmm);
+                g_real_winmm = nullptr;
+            }
         }
     }
     return TRUE;

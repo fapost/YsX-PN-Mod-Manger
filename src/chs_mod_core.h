@@ -30,6 +30,13 @@ struct LangEnumEntry {
     const char* name;
 };
 
+// 统一获取游戏 exe 所在目录（带末尾反斜杠，缓存）
+std::string GetExeDir();
+
+// 通用 PE IAT Hook 工具（支持 OriginalFirstThunk 回退）
+bool PatchIatEntry(void* module_handle, const char* target_dll, const char* func_name,
+                   void* hook_fn, void** out_orig);
+
 // 初始化所有 AOB Hooks（任一特征码失败仅跳过对应模块，不崩溃）
 bool InstallLanguageHooks();
 
@@ -39,6 +46,7 @@ void ReportVfsStatus();
 
 // MOD 管理器（YsX PN Mod\mods\<id>\ + YsX PN Mod\mods.cfg + DX11 悬浮界面）
 void InitModManager();
+void ShutdownModManager();
 bool IsModEnabled(const char* mod_id);
 bool ResolveChsAssetPath(const char* exe_dir, const char* rel_subpath, char* out_rel_path, size_t out_cap);
 bool ResolveModOverridePath(const char* exe_dir, const char* norm_rel_path, char* out_rel_path, size_t out_cap);

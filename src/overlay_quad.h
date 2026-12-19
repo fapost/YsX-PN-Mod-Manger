@@ -225,8 +225,8 @@ public:
         ctx_->IAGetInputLayout(&old_il_);
         ctx_->IAGetVertexBuffers(0, 1, &old_vb_, &old_vb_stride_, &old_vb_offset_);
         ctx_->IAGetPrimitiveTopology(&old_topo_);
-        ctx_->VSGetShader(&old_vs_, old_vs_ci_, &old_vs_ci_cnt_);
-        ctx_->PSGetShader(&old_ps_, old_ps_ci_, &old_ps_ci_cnt_);
+        ctx_->VSGetShader(&old_vs_, nullptr, nullptr);
+        ctx_->PSGetShader(&old_ps_, nullptr, nullptr);
         ctx_->PSGetShaderResources(0, 1, &old_srv_);
         ctx_->PSGetSamplers(0, 1, &old_samp_);
     }
@@ -241,8 +241,8 @@ public:
         ctx_->IASetInputLayout(old_il_);
         ctx_->IASetVertexBuffers(0, 1, &old_vb_, &old_vb_stride_, &old_vb_offset_);
         ctx_->IASetPrimitiveTopology(old_topo_);
-        ctx_->VSSetShader(old_vs_, old_vs_ci_, old_vs_ci_cnt_);
-        ctx_->PSSetShader(old_ps_, old_ps_ci_, old_ps_ci_cnt_);
+        ctx_->VSSetShader(old_vs_, nullptr, 0);
+        ctx_->PSSetShader(old_ps_, nullptr, 0);
         ctx_->PSSetShaderResources(0, 1, &old_srv_);
         ctx_->PSSetSamplers(0, 1, &old_samp_);
 
@@ -258,8 +258,6 @@ public:
         rel(old_ps_);
         rel(old_srv_);
         rel(old_samp_);
-        for (UINT i = 0; i < old_vs_ci_cnt_; ++i) rel(old_vs_ci_[i]);
-        for (UINT i = 0; i < old_ps_ci_cnt_; ++i) rel(old_ps_ci_[i]);
     }
 
     D3D11StateGuard(const D3D11StateGuard&) = delete;
@@ -283,11 +281,7 @@ private:
     UINT old_vb_offset_ = 0;
     D3D11_PRIMITIVE_TOPOLOGY old_topo_ = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
     ID3D11VertexShader* old_vs_ = nullptr;
-    ID3D11ClassInstance* old_vs_ci_[8]{};
-    UINT old_vs_ci_cnt_ = 8;
     ID3D11PixelShader* old_ps_ = nullptr;
-    ID3D11ClassInstance* old_ps_ci_[8]{};
-    UINT old_ps_ci_cnt_ = 8;
     ID3D11ShaderResourceView* old_srv_ = nullptr;
     ID3D11SamplerState* old_samp_ = nullptr;
 };

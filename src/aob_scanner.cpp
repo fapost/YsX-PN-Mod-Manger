@@ -16,17 +16,30 @@ namespace chs_mod {
 namespace {
 
 std::mutex g_log_mutex;
+std::string g_cached_exe_dir;
+std::mutex g_exe_dir_mutex;
 
 void WriteLogLine(const char* level, const char* module, const char* code,
                   const std::string& msg) {
-    std::lock_guard<std::mutex> lock(g_log_mutex);
-    std::error_code ec;
-    std::filesystem::create_directories("YsX PN Mod\\logs", ec);
+    const std::string exe_dir = GetExeDir();
+    const std::string log_dir = exe_dir + "YsX PN Mod\\logs";
+    const std::string log_path = exe_dir + kLogPath;
 
-    std::ofstream ofs(kLogPath, std::ios::app | std::ios::binary);
+    std::lock_guard<std::mutex> lock(g_log_mutex);
+    static bool s_log_initialized = false;
+    if (!s_log_initialized) {
+        std::error_code ec;
+        std::filesystem::create_directories(log_dir, ec);
+    }
+
+    const auto open_mode = s_log_initialized
+        ? (std::ios::app | std::ios::binary)
+        : (std::ios::trunc | std::ios::binary);
+    std::ofstream ofs(log_path, open_mode);
     if (!ofs.is_open()) {
         return;
     }
+    s_log_initialized = true;
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -163,6 +176,64 @@ AobResult ScanTextSection(const char* pattern_name, const char* ida_pattern) {
     }
 
     return result;
+}
+
+std::string GetExeDir() {
+    std::lock_guard<std::mutex> lock(g_exe_dir_mutex);
+    if (!g_cached_exe_dir.empty()) {
+        return g_cached_exe_dir;
+    }
+    char buf[MAX_PATH]{};
+    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        for (int i = static_cast<int>(n) - 1; i >= 0; --i) {
+            if (buf[i] == '\\' || buf[i] == '/') {
+                buf[i + 1] = '\0';
+                break;
+            }
+        }
+        g_cached_exe_dir = buf;
+    }
+    return g_cached_exe_dir;
+}
+
+bool PatchIatEntry(void* module_handle, const char* target_dll, const char* func_name,
+                   void* hook_fn, void** out_orig) {
+    if (!module_handle || !target_dll || !func_name || !hook_fn) return false;
+    auto base = reinterpret_cast<uintptr_t>(module_handle);
+    auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+    auto* nt = reinterpret_cast<IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
+
+    const auto& imp_dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!imp_dir.VirtualAddress || !imp_dir.Size) return false;
+
+    auto* imp = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + imp_dir.VirtualAddress);
+    for (; imp->Name; ++imp) {
+        const char* dll_name = reinterpret_cast<const char*>(base + imp->Name);
+        if (_stricmp(dll_name, target_dll) != 0) continue;
+
+        if (!imp->OriginalFirstThunk) continue;
+        auto* orig_thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->OriginalFirstThunk);
+        auto* iat_thunk = reinterpret_cast<IMAGE_THUNK_DATA*>(base + imp->FirstThunk);
+
+        for (; orig_thunk->u1.AddressOfData; ++orig_thunk, ++iat_thunk) {
+            if (IMAGE_SNAP_BY_ORDINAL(orig_thunk->u1.Ordinal)) continue;
+            auto* by_name = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + orig_thunk->u1.AddressOfData);
+            if (std::strcmp(reinterpret_cast<const char*>(by_name->Name), func_name) != 0) continue;
+
+            DWORD old_prot = 0;
+            void** slot = reinterpret_cast<void**>(&iat_thunk->u1.Function);
+            if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) return false;
+            if (out_orig) *out_orig = *slot;
+            *slot = hook_fn;
+            DWORD dummy = 0;
+            VirtualProtect(slot, sizeof(void*), old_prot, &dummy);
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace chs_mod

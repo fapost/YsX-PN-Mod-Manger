@@ -1,10 +1,10 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include "chs_mod_core.h"
 #include "chs_mod_plugin.h"
 #include "overlay_quad.h"
 
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
 #include <windows.h>
 #include <shellapi.h>
 #include <d3d11.h>
@@ -35,7 +35,6 @@ struct ModEntry {
 
 std::mutex g_mods_mtx;
 std::vector<ModEntry> g_mods;
-std::string g_exe_dir;
 std::atomic<bool> g_mods_inited{false};
 std::atomic<bool> g_panel_open{false};
 std::atomic<bool> g_overlay_dirty{true};
@@ -290,22 +289,6 @@ std::wstring Utf8ToWide(const std::string& s) {
     return out;
 }
 
-std::string GetExeDir() {
-    if (!g_exe_dir.empty()) return g_exe_dir;
-    char buf[MAX_PATH]{};
-    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
-        for (int i = static_cast<int>(n) - 1; i >= 0; --i) {
-            if (buf[i] == '\\' || buf[i] == '/') {
-                buf[i + 1] = '\0';
-                break;
-            }
-        }
-        g_exe_dir = buf;
-    }
-    return g_exe_dir;
-}
-
 bool FileExists(const std::string& path) {
     DWORD attr = GetFileAttributesA(path.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
@@ -366,13 +349,15 @@ void ReadModIni(const std::string& ini_path, ModEntry& e) {
     ReadKeyValueFile(ini_path, [&](const std::string& k, const std::string& v) {
         if (_stricmp(k.c_str(), "name") == 0 && !v.empty()) {
             e.display_name = Utf8ToWide(v);
-        } else if (_stricmp(k.c_str(), "desc") == 0 && !v.empty()) {
+        } else if ((_stricmp(k.c_str(), "desc") == 0 || _stricmp(k.c_str(), "description") == 0) && !v.empty()) {
             e.desc = Utf8ToWide(v);
+        } else if (_stricmp(k.c_str(), "default_enabled") == 0 && !v.empty()) {
+            e.enabled = (v == "1" || _stricmp(v.c_str(), "true") == 0 || _stricmp(v.c_str(), "on") == 0);
         }
     });
 }
 
-void ScanModsLocked() {
+void ScanModsLocked(bool load_plugins = true) {
     g_mods.clear();
     const std::string dir = GetExeDir();
     const std::string mods_root = dir + "YsX PN Mod\\mods";
@@ -390,9 +375,9 @@ void ScanModsLocked() {
             e.id = fd.cFileName;
             e.display_name = Utf8ToWide(e.id);
             e.desc = L"自定义覆写 Mod";
+            ReadModIni(mods_root + "\\" + e.id + "\\mod.ini", e);
             auto it = cfg.find(e.id);
             if (it != cfg.end()) e.enabled = it->second;
-            ReadModIni(mods_root + "\\" + e.id + "\\mod.ini", e);
             g_mods.push_back(std::move(e));
         } while (FindNextFileA(h, &fd));
         FindClose(h);
@@ -401,8 +386,10 @@ void ScanModsLocked() {
     std::sort(g_mods.begin(), g_mods.end(), [](const ModEntry& a, const ModEntry& b) {
         return _stricmp(a.id.c_str(), b.id.c_str()) < 0;
     });
-    for (const auto& m : g_mods) {
-        LoadPluginIfPresentLocked(m, dir);
+    if (load_plugins) {
+        for (const auto& m : g_mods) {
+            LoadPluginIfPresentLocked(m, dir);
+        }
     }
     g_overlay_dirty.store(true);
 }
@@ -425,6 +412,7 @@ int g_tex_w = 0;
 int g_tex_h = 0;
 HDC g_mem_dc = nullptr;
 HBITMAP g_mem_bmp = nullptr;
+HGDIOBJ g_old_bmp = nullptr;
 void* g_bmp_bits = nullptr;
 HFONT g_font_title = nullptr;
 HFONT g_font_body = nullptr;
@@ -463,6 +451,7 @@ void EnsureCanvas(int w, int h) {
     if (w == g_tex_w && h == g_tex_h && g_tex && g_mem_dc) return;
     if (g_srv) { g_srv->Release(); g_srv = nullptr; }
     if (g_tex) { g_tex->Release(); g_tex = nullptr; }
+    if (g_mem_dc && g_old_bmp) { SelectObject(g_mem_dc, g_old_bmp); g_old_bmp = nullptr; }
     if (g_mem_bmp) { DeleteObject(g_mem_bmp); g_mem_bmp = nullptr; }
     if (g_mem_dc) { DeleteDC(g_mem_dc); g_mem_dc = nullptr; }
 
@@ -477,7 +466,7 @@ void EnsureCanvas(int w, int h) {
     bi.bmiHeader.biCompression = BI_RGB;
     g_mem_dc = CreateCompatibleDC(nullptr);
     g_mem_bmp = CreateDIBSection(g_mem_dc, &bi, DIB_RGB_COLORS, &g_bmp_bits, nullptr, 0);
-    SelectObject(g_mem_dc, g_mem_bmp);
+    g_old_bmp = SelectObject(g_mem_dc, g_mem_bmp);
 
     ysx_overlay::CreateDynamicBgraTexture(g_dev, w, h, &g_tex, &g_srv);
     g_overlay_dirty.store(true);
@@ -779,40 +768,6 @@ BOOL WINAPI Hook_QueryPerformanceCounter(LARGE_INTEGER* lpPerformanceCount) {
     return TRUE;
 }
 
-bool InstallIatHook(const char* dll_name, const char* func_name, void* hook_fn, void** out_orig) {
-    HMODULE base = GetModuleHandleW(nullptr);
-    if (!base) return false;
-    auto* dos = reinterpret_cast<PIMAGE_DOS_HEADER>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
-    auto* nt = reinterpret_cast<PIMAGE_NT_HEADERS>(reinterpret_cast<uint8_t*>(base) + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE) return false;
-    const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    if (!dir.VirtualAddress) return false;
-
-    auto* imp = reinterpret_cast<PIMAGE_IMPORT_DESCRIPTOR>(reinterpret_cast<uint8_t*>(base) + dir.VirtualAddress);
-    for (; imp->Name; ++imp) {
-        const char* mod_name = reinterpret_cast<const char*>(reinterpret_cast<uint8_t*>(base) + imp->Name);
-        if (_stricmp(mod_name, dll_name) != 0) continue;
-        auto* orig_thunk = reinterpret_cast<PIMAGE_THUNK_DATA>(reinterpret_cast<uint8_t*>(base) + imp->OriginalFirstThunk);
-        auto* iat_thunk  = reinterpret_cast<PIMAGE_THUNK_DATA>(reinterpret_cast<uint8_t*>(base) + imp->FirstThunk);
-        if (!imp->OriginalFirstThunk) continue;
-        for (; orig_thunk->u1.AddressOfData; ++orig_thunk, ++iat_thunk) {
-            if (IMAGE_SNAP_BY_ORDINAL(orig_thunk->u1.Ordinal)) continue;
-            auto* ibn = reinterpret_cast<PIMAGE_IMPORT_BY_NAME>(
-                reinterpret_cast<uint8_t*>(base) + orig_thunk->u1.AddressOfData);
-            if (std::strcmp(reinterpret_cast<const char*>(ibn->Name), func_name) != 0) continue;
-            DWORD old_prot = 0;
-            if (!VirtualProtect(&iat_thunk->u1.Function, sizeof(void*), PAGE_READWRITE, &old_prot)) return false;
-            if (out_orig) *out_orig = reinterpret_cast<void*>(iat_thunk->u1.Function);
-            iat_thunk->u1.Function = reinterpret_cast<ULONG_PTR>(hook_fn);
-            DWORD dummy = 0;
-            VirtualProtect(&iat_thunk->u1.Function, sizeof(void*), old_prot, &dummy);
-            return true;
-        }
-    }
-    return false;
-}
-
 int g_cursor_show_delta = 0;
 
 void SetPanelOpen(bool open) {
@@ -1043,22 +998,25 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
 
         if (!g_panel_open.load()) {
             if (g_present_cb_count.load(std::memory_order_acquire) > 0 && g_dev && g_ctx) {
-                DXGI_SWAP_CHAIN_DESC sd{};
-                int w = 0, h = 0;
-                if (SUCCEEDED(sc->GetDesc(&sd))) {
-                    w = static_cast<int>(sd.BufferDesc.Width);
-                    h = static_cast<int>(sd.BufferDesc.Height);
-                }
-                std::vector<YsXMod_Present_Fn> cbs;
+                YsXMod_Present_Fn cbs[16]{};
+                size_t cb_n = 0;
                 {
                     std::lock_guard<std::mutex> lock(g_present_cb_mtx);
-                    cbs.reserve(g_present_cbs.size());
                     for (const auto& kv : g_present_cbs) {
-                        if (kv.second) cbs.push_back(kv.second);
+                        if (kv.second && cb_n < 16) cbs[cb_n++] = kv.second;
                     }
                 }
-                for (auto fn : cbs) {
-                    fn(sc, g_dev, g_ctx, w, h);
+                if (cb_n > 0) {
+                    DXGI_SWAP_CHAIN_DESC sd{};
+                    int w = 0, h = 0;
+                    if (SUCCEEDED(sc->GetDesc(&sd))) {
+                        w = static_cast<int>(sd.BufferDesc.Width);
+                        h = static_cast<int>(sd.BufferDesc.Height);
+                    }
+                    ysx_overlay::D3D11StateGuard state_guard(g_ctx);
+                    for (size_t i = 0; i < cb_n; ++i) {
+                        cbs[i](sc, g_dev, g_ctx, w, h);
+                    }
                 }
             }
             return g_orig_Present(sc, sync, flags);
@@ -1197,7 +1155,20 @@ bool InstallPresentHook() {
     return ok;
 }
 
+void LoadPendingPlugins() {
+    std::lock_guard<std::mutex> lk(g_mods_mtx);
+    const std::string dir = GetExeDir();
+    for (const auto& m : g_mods) {
+        LoadPluginIfPresentLocked(m, dir);
+    }
+    char msg[160]{};
+    std::snprintf(msg, sizeof(msg), "Loaded %zu plugin(s) from YsX PN Mod\\mods\\ (outside Loader Lock).",
+                  g_plugins.size());
+    LogInfo("MODMGR", "PLUGINS_READY", msg);
+}
+
 DWORD WINAPI OverlayInitThread(LPVOID) {
+    LoadPendingPlugins();
     Sleep(1500);
     InstallPresentHook();
     return 0;
@@ -1208,22 +1179,37 @@ DWORD WINAPI OverlayInitThread(LPVOID) {
 void InitModManager() {
     if (g_mods_inited.exchange(true)) return;
     std::lock_guard<std::mutex> lk(g_mods_mtx);
-    ScanModsLocked();
+    ScanModsLocked(false); // Defer LoadLibraryA for plugin.dll out of DllMain Loader Lock
     ResolveReturnToTitle();
-    const bool raw_ok = InstallIatHook("USER32.dll", "GetRawInputBuffer",
-                                       reinterpret_cast<void*>(&Hook_GetRawInputBuffer),
-                                       reinterpret_cast<void**>(&g_orig_GetRawInputBuffer));
-    const bool qpc_ok = InstallIatHook("KERNEL32.dll", "QueryPerformanceCounter",
-                                       reinterpret_cast<void*>(&Hook_QueryPerformanceCounter),
-                                       reinterpret_cast<void**>(&g_orig_QPC));
+    HMODULE exe = GetModuleHandleW(nullptr);
+    const bool raw_ok = PatchIatEntry(exe, "USER32.dll", "GetRawInputBuffer",
+                                      reinterpret_cast<void*>(&Hook_GetRawInputBuffer),
+                                      reinterpret_cast<void**>(&g_orig_GetRawInputBuffer));
+    const bool qpc_ok = PatchIatEntry(exe, "KERNEL32.dll", "QueryPerformanceCounter",
+                                      reinterpret_cast<void*>(&Hook_QueryPerformanceCounter),
+                                      reinterpret_cast<void**>(&g_orig_QPC));
     char iat_msg[128]{};
     std::snprintf(iat_msg, sizeof(iat_msg), "GetRawInputBuffer=%d QueryPerformanceCounter=%d",
                   raw_ok ? 1 : 0, qpc_ok ? 1 : 0);
     LogInfo("MODMGR", "IAT_HOOK", iat_msg);
     char msg[160]{};
-    std::snprintf(msg, sizeof(msg), "Discovered %zu mod(s), loaded %zu plugin(s) from YsX PN Mod\\mods\\",
-                  g_mods.size(), g_plugins.size());
+    std::snprintf(msg, sizeof(msg), "Discovered %zu mod(s) from YsX PN Mod\\mods\\", g_mods.size());
     LogInfo("MODMGR", "INIT", msg);
+}
+
+void ShutdownModManager() {
+    {
+        std::lock_guard<std::mutex> lock(g_present_cb_mtx);
+        g_present_cbs.clear();
+        g_present_cb_count.store(0, std::memory_order_release);
+    }
+    std::lock_guard<std::mutex> lk(g_mods_mtx);
+    for (auto& kv : g_plugins) {
+        if (kv.second && kv.second->shutdown_fn) {
+            kv.second->shutdown_fn();
+        }
+    }
+    g_plugins.clear();
 }
 
 bool IsModEnabled(const char* mod_id) {

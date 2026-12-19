@@ -25,12 +25,21 @@
 
 namespace {
 
-// Verified RVAs for Ys X: Proud Nordics (NISA Steam, ImageBase 0x140000000)
-constexpr uintptr_t RVA_SET_EXP_BAR_RATIO = 0x06F1820;
-constexpr uintptr_t RVA_HUD_EXP_RET       = 0x0307593; // right after `call 0x6F1820` at 0x30758E
-constexpr uintptr_t RVA_GET_LEVEL_ENTRY   = 0x0382D50;
+// Single unique AOB for the HUD EXP-bar update call site:
+//   +0x00: E8 <rel32>  call GetLevelEntry
+//   +0x4F: E8 <rel32>  call SetExpBarRatio
+//   +0x54: 48 8B 8F 40 01 02 00  (return address g_hud_exp_ret)
+constexpr const char* kExpHudCallSitePattern =
+    "E8 ? ? ? ? "
+    "66 0F 73 DE 0C 41 0F 28 C8 66 0F 7E F1 0F 10 50 20 "
+    "66 0F 73 DA 0C 66 0F 7E D0 41 0F 28 D3 66 0F 6E C1 "
+    "0F 5B C0 2B C1 F3 0F 5C F8 66 0F 6E C0 0F 5B C0 "
+    "F3 0F 5F CF F3 0F 5E C8 F3 0F 5D D1 EB 04 41 0F 28 D0 "
+    "0F 28 CA 49 8B CD "
+    "E8 ? ? ? ? "
+    "48 8B 8F 40 01 02 00";
 
-// Exact 14-byte prologue at 0x06F1820:
+// Exact 14-byte prologue of SetExpBarRatio:
 //   48 83 EC 08              sub rsp, 8
 //   48 8B 01                 mov rax, [rcx]
 //   4C 8B 98 C8 00 00 00     mov r11, [rax+0xC8]
@@ -47,6 +56,7 @@ const YsXModHostAPI* g_api = nullptr;
 std::string g_mod_dir;
 uintptr_t g_base = 0;
 uint8_t* g_hook_target = nullptr;
+uintptr_t g_hud_exp_ret = 0;
 uint8_t* g_trampoline = nullptr;
 GetLevelEntryFn g_get_level_entry = nullptr;
 bool g_hook_installed = false;
@@ -81,7 +91,6 @@ struct ExpState {
     int64_t cur_in_lv = 0;
     int64_t need_in_lv = 0;
     float ratio = 0.0f;
-    float prev_ratio = 0.0f;
 
     // Animation state (timestamps in GetTickCount64 ms)
     ULONGLONG last_hud_tick_ms = 0;
@@ -91,20 +100,10 @@ struct ExpState {
     float flash_from_ratio = 0.0f;
     ULONGLONG levelup_start_ms = 0;
     int32_t levelup_new_lv = 0;
-    uint32_t w_f68 = 0;
     uint32_t w_f6c = 0;
-    uint32_t w_f70 = 0;
-    uint32_t w_f74 = 0;
     uint64_t w_ptr20 = 0;
-    uint64_t w_ptr38 = 0;
-    uint64_t last_widget = 0;
-    ULONGLONG ingame_enter_ms = 0;
-    float adol_alpha = 0.0f;
-    float kargia_alpha = 0.0f;
     float root_alpha = 0.0f;
     bool widget_visible = false;
-    int log_count = 0;
-    int vis_log_count = 0;
 };
 ExpState g_state;
 
@@ -169,18 +168,14 @@ static bool SafeReadExpInfo(void* rsi_ptr, GetLevelEntryFn fn,
     }
 }
 
-static bool SafeReadWidgetFlags(void* widget, uint64_t* ptr00, uint32_t* f68, uint32_t* f6c, uint32_t* f70, uint32_t* f74, uint64_t* ptr20, uint64_t* ptr38, float* root_alpha) {
+static bool SafeReadWidgetFlags(void* widget, uint64_t* ptr00, uint32_t* f6c, uint64_t* ptr20, float* root_alpha) {
     if (!widget) return false;
     __try {
         const uint8_t* w = static_cast<const uint8_t*>(widget);
         *ptr00 = *reinterpret_cast<const uint64_t*>(w + 0x00);
         const uint8_t* root_node = *reinterpret_cast<const uint8_t* const*>(w + 0x08);
         *ptr20 = *reinterpret_cast<const uint64_t*>(w + 0x20);
-        *ptr38 = *reinterpret_cast<const uint64_t*>(w + 0x38);
-        *f68   = *reinterpret_cast<const uint32_t*>(w + 0x68);
         *f6c   = *reinterpret_cast<const uint32_t*>(w + 0x6C);
-        *f70   = *reinterpret_cast<const uint32_t*>(w + 0x70);
-        *f74   = *reinterpret_cast<const uint32_t*>(w + 0x74);
         if (root_node) {
             float ra = *reinterpret_cast<const float*>(root_node + 0x68);
             *root_alpha = (ra >= 0.0f && ra <= 1.0f) ? ra : 0.0f;
@@ -194,8 +189,8 @@ static bool SafeReadWidgetFlags(void* widget, uint64_t* ptr00, uint32_t* f68, ui
 }
 
 void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret_addr) {
-    if (ret_addr != g_base + RVA_HUD_EXP_RET) {
-        return; // Ignore reset/init JMP at 0x6F0F4A
+    if (ret_addr != g_hud_exp_ret) {
+        return; // Ignore non-HUD reset/init callers
     }
 
     const ULONGLONG now = GetTickCount64();
@@ -207,10 +202,10 @@ void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret
         return;
     }
 
-    uint64_t ptr00 = 0, ptr20 = 0, ptr38 = 0;
-    uint32_t f68 = 0, f6c = 0, f70 = 0, f74 = 0;
+    uint64_t ptr00 = 0, ptr20 = 0;
+    uint32_t f6c = 0;
     float root_alpha = 0.0f;
-    bool w_ok = SafeReadWidgetFlags(widget, &ptr00, &f68, &f6c, &f70, &f74, &ptr20, &ptr38, &root_alpha);
+    bool w_ok = SafeReadWidgetFlags(widget, &ptr00, &f6c, &ptr20, &root_alpha);
 
     uint32_t char_id = 0, prev_thr = 0, next_thr = 0;
     int32_t lv = 0;
@@ -219,30 +214,16 @@ void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret
 
     AcquireSRWLockExclusive(&g_state_lock);
     g_state.last_hud_tick_ms = now;
-    g_state.last_widget = reinterpret_cast<uint64_t>(widget);
 
     const bool prev_vis = g_state.widget_visible;
     const bool not_title = (f6c >= 4); // verified live: title=3, in-game=7/8
     const bool now_vis  = w_ok && (ptr20 != 0) && not_title && (root_alpha > 0.01f);
 
     if (w_ok) {
-        const bool vis_changed = (now_vis != prev_vis || (ptr20 != 0) != (g_state.w_ptr20 != 0));
-        g_state.w_f68 = f68;
         g_state.w_f6c = f6c;
-        g_state.w_f70 = f70;
-        g_state.w_f74 = f74;
         g_state.w_ptr20 = ptr20;
-        g_state.w_ptr38 = ptr38;
         g_state.root_alpha = root_alpha;
         g_state.widget_visible = now_vis;
-        if (vis_changed && g_state.vis_log_count < 32) {
-            char vmsg[192]{};
-            std::snprintf(vmsg, sizeof(vmsg),
-                          "root_a=%.3f f6c=%u layout=%llX vis=%d",
-                          root_alpha, f6c, (unsigned long long)ptr00, now_vis ? 1 : 0);
-            LogInfo("VIS_STATE", vmsg);
-            g_state.vis_log_count++;
-        }
     } else {
         g_state.root_alpha = 0.0f;
         g_state.widget_visible = false;
@@ -274,18 +255,6 @@ void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret
             }
         }
 
-        if (g_state.log_count < 6 || (g_state.valid && total_exp != g_state.total_exp)) {
-            char msg[192]{};
-            std::snprintf(msg, sizeof(msg),
-                          "char=%u lv=%d total=%lld (%lld/%lld) ratio=%.4f prev=%u next=%u",
-                          char_id, lv, (long long)total_exp,
-                          (long long)cur_in_lv, (long long)need_in_lv,
-                          clamped, prev_thr, next_thr);
-            LogInfo("EXP_SAMPLE", msg);
-            g_state.log_count++;
-        }
-
-        g_state.prev_ratio = g_state.ratio;
         g_state.char_id = char_id;
         g_state.level = lv;
         g_state.total_exp = total_exp;
@@ -300,10 +269,25 @@ void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret
 // Build x64 trampoline stub that preserves volatile regs + reads rsi & ret_addr
 bool InstallHook() {
     g_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
-    if (!g_base) return false;
+    if (!g_base || !g_api || !g_api->scan_text || !g_api->alloc_near_exec) return false;
 
-    g_hook_target = reinterpret_cast<uint8_t*>(g_base + RVA_SET_EXP_BAR_RATIO);
-    g_get_level_entry = reinterpret_cast<GetLevelEntryFn>(g_base + RVA_GET_LEVEL_ENTRY);
+    size_t match_count = 0;
+    const uintptr_t call_site = g_api->scan_text("ExpHud_CallSite", kExpHudCallSitePattern, &match_count);
+    if (!call_site || match_count != 1) {
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "ExpHud_CallSite AOB scan failed (matches=%zu).", match_count);
+        LogWarn("AOB_FAIL", msg);
+        return false;
+    }
+
+    int32_t rel_get = 0;
+    int32_t rel_set = 0;
+    std::memcpy(&rel_get, reinterpret_cast<const void*>(call_site + 1), sizeof(rel_get));
+    std::memcpy(&rel_set, reinterpret_cast<const void*>(call_site + 0x50), sizeof(rel_set));
+
+    g_get_level_entry = reinterpret_cast<GetLevelEntryFn>(call_site + 5 + static_cast<intptr_t>(rel_get));
+    g_hook_target     = reinterpret_cast<uint8_t*>(call_site + 0x54 + static_cast<intptr_t>(rel_set));
+    g_hud_exp_ret     = call_site + 0x54;
 
     if (std::memcmp(g_hook_target, kExpectedPrologue, sizeof(kExpectedPrologue)) != 0) {
         LogWarn("HOOK_MISMATCH", "SetExpBarRatio prologue bytes did not match expected 14-byte sequence.");
@@ -391,7 +375,13 @@ bool InstallHook() {
     FlushInstructionCache(GetCurrentProcess(), g_hook_target, 14);
 
     g_hook_installed = true;
-    LogInfo("HOOK_OK", "Hooked SetExpBarRatio (0x06F1820) for live EXP & HUD sync.");
+    char hmsg[192]{};
+    std::snprintf(hmsg, sizeof(hmsg),
+                  "Hooked SetExpBarRatio via AOB (set=0x%llX get=0x%llX ret=0x%llX).",
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_hook_target) - g_base),
+                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(g_get_level_entry) - g_base),
+                  static_cast<unsigned long long>(g_hud_exp_ret - g_base));
+    LogInfo("HOOK_OK", hmsg);
     return true;
 }
 
@@ -640,82 +630,6 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
     const ULONGLONG now = GetTickCount64();
     const ULONGLONG timeout_ms = static_cast<ULONGLONG>(std::max(40, g_cfg.hud_timeout_ms));
 
-    // Diagnostic snapshot hotkey (F9): log OnPresent state + widget/root raw bytes + vtable RVAs
-    if (GetAsyncKeyState(VK_F9) & 1) {
-        auto safe_readable = [](uintptr_t addr, size_t n) -> bool {
-            if (!addr) return false;
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT) return false;
-            return (addr + n) <= (reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
-        };
-        auto dump_u32 = [&](const char* tag, uintptr_t base_addr, size_t byte_len) {
-            if (!safe_readable(base_addr, byte_len)) {
-                char msg[128]{};
-                std::snprintf(msg, sizeof(msg), "%s unreadable addr=%llX", tag, (unsigned long long)base_addr);
-                LogInfo("SNAP", msg);
-                return;
-            }
-            const uint32_t* dw = reinterpret_cast<const uint32_t*>(base_addr);
-            size_t count = byte_len / 4;
-            for (size_t i = 0; i < count; i += 8) {
-                char line[256]{};
-                int pos = std::snprintf(line, sizeof(line), "%s+0x%02zX:", tag, i * 4);
-                size_t end = std::min(count, i + 8);
-                for (size_t j = i; j < end; ++j) {
-                    pos += std::snprintf(line + pos, sizeof(line) - pos, " %08X", dw[j]);
-                }
-                LogInfo("SNAP", line);
-            }
-        };
-
-        char stline[256]{};
-        const long long hud_age = s.last_hud_tick_ms ? static_cast<long long>(now - s.last_hud_tick_ms) : -1LL;
-        std::snprintf(stline, sizeof(stline),
-                      "STATE en=%d valid=%d hud_age=%lldms timeout=%llu req_flag=%d vis=%d f6c=%u ptr20=%llX widget=%llX base=%llX",
-                      g_enabled.load(std::memory_order_relaxed) ? 1 : 0,
-                      s.valid ? 1 : 0,
-                      hud_age,
-                      (unsigned long long)timeout_ms,
-                      g_cfg.require_widget_flag,
-                      s.widget_visible ? 1 : 0,
-                      s.w_f6c,
-                      (unsigned long long)s.w_ptr20,
-                      (unsigned long long)s.last_widget,
-                      (unsigned long long)g_base);
-        LogInfo("SNAP", stline);
-
-        if (s.last_widget) {
-            const uintptr_t w = static_cast<uintptr_t>(s.last_widget);
-            dump_u32("W", w, 0x80);
-            if (safe_readable(w, 0x40)) {
-                const uint64_t* ptrs = reinterpret_cast<const uint64_t*>(w);
-                const int check_idx[] = {1, 2, 4}; // W[0x08]=root, W[0x10]=Adol_HP_Number, W[0x20]=Lv_Number
-                for (int idx : check_idx) {
-                    uintptr_t obj = static_cast<uintptr_t>(ptrs[idx]);
-                    if (!safe_readable(obj, 0x90)) continue;
-                    uint64_t vt = *reinterpret_cast<const uint64_t*>(obj);
-                    long long vt_rva = (g_base && vt >= g_base) ? static_cast<long long>(vt - g_base) : -1LL;
-                    char name[24]{};
-                    std::memcpy(name, reinterpret_cast<const uint8_t*>(obj) + 0x78, 16);
-                    for (int k = 0; k < 16; ++k) {
-                        if (name[k] == 0) break;
-                        if (static_cast<unsigned char>(name[k]) < 32 || static_cast<unsigned char>(name[k]) > 126) name[k] = '?';
-                    }
-                    char vline[192]{};
-                    std::snprintf(vline, sizeof(vline), "VT W[0x%02X]=%llX vt=%llX rva=0x%llX name=\"%s\"",
-                                  idx * 8, (unsigned long long)obj, (unsigned long long)vt,
-                                  (unsigned long long)vt_rva, name);
-                    LogInfo("SNAP", vline);
-                }
-                uintptr_t root_node = static_cast<uintptr_t>(ptrs[1]);
-                if (root_node) {
-                    dump_u32("ROOTN", root_node, 0x80);
-                }
-            }
-        }
-        LogInfo("SNAP", "--- snapshot done ---");
-    }
-
     if (!s.valid) return;
 
     // Hot-reload config.ini only when file write time changes (checked every 500ms).
@@ -911,9 +825,7 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
         s_vb_key.bottom_margin = g_cfg.bar_bottom_margin;
     }
 
-    // Save/restore full touched D3D11 pipeline state via RAII guard
-    ysx_overlay::D3D11StateGuard state_guard(ctx);
-
+    // D3D11 pipeline state is saved/restored once per frame by host Hook_Present.
     ID3D11Texture2D* back = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
     if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) && back) {
@@ -932,18 +844,20 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
     g_api = api;
     g_mod_dir = api->mod_dir ? api->mod_dir : "";
     g_enabled.store(api->initial_enabled != 0, std::memory_order_release);
-    LoadConfig();
 
-    if (!InstallHook()) {
-        return 0;
-    }
-    if (api->api_version >= 2 && api->register_present_callback) {
-        api->register_present_callback(api->mod_id, &OnPresent);
-        LogInfo("PRESENT_OK", "Registered EXP HUD Present overlay callback.");
-    } else {
+    if (api->api_version < 2 ||
+        api->struct_size < offsetof(YsXModHostAPI, register_present_callback) + sizeof(api->register_present_callback) ||
+        !api->register_present_callback) {
         LogWarn("NO_PRESENT_API", "Host winmm.dll API version < 2; HUD overlay disabled.");
         return 0;
     }
+
+    LoadConfig();
+    if (!InstallHook()) {
+        return 0;
+    }
+    api->register_present_callback(api->mod_id, &OnPresent);
+    LogInfo("PRESENT_OK", "Registered EXP HUD Present overlay callback.");
     return 1;
 }
 

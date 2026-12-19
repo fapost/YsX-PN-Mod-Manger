@@ -1,17 +1,8 @@
-param(
-    [Parameter(Mandatory = $true)]
-    [string]$GameDir,
-    [string]$CompileBat = ""
-)
-
 $ErrorActionPreference = "Stop"
-$root = $GameDir
-if ([string]::IsNullOrWhiteSpace($CompileBat)) {
-    $CompileBat = Join-Path $root "_cn_work\build\_compile.bat"
-}
-$compileBat = $CompileBat
+$root = "D:\SteamLibrary\steamapps\common\Ys X Proud Nordics"
+$compileBat = Join-Path $root "_cn_work\build\_compile.bat"
 
-Write-Host "[1/3] Building winmm.dll (host), one_hit_999999\plugin.dll, and dana_karja\plugin.dll..." -ForegroundColor Cyan
+Write-Host "[1/3] Building winmm.dll (host), one_hit_999999, god_mode, dana_karja, and exp_hud plugin.dll..." -ForegroundColor Cyan
 & cmd.exe /c "`"$compileBat`""
 if ($LASTEXITCODE -ne 0) {
     throw "Build failed with exit code: $LASTEXITCODE"
@@ -55,7 +46,7 @@ if ($running) {
 
 Copy-Item -LiteralPath (Join-Path $root "_cn_work\build\winmm.dll") -Destination (Join-Path $root "winmm.dll") -Force
 
-$plugins = @("one_hit_999999", "dana_karja", "exp_hud")
+$plugins = @("one_hit_999999", "god_mode", "dana_karja", "exp_hud")
 foreach ($id in $plugins) {
     $dstDir = Join-Path $root ("YsX PN Mod\mods\" + $id)
     if (-not (Test-Path -LiteralPath $dstDir)) {

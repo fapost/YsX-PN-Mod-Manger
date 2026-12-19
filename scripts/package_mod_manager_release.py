@@ -1,18 +1,9 @@
-import argparse
 import os
 import zipfile
 
-parser = argparse.ArgumentParser(description="Package YsX PN Mod Manager release ZIP without zh_cn.")
-parser.add_argument("--game-dir", default=os.environ.get("YSX_GAME_DIR", ""), help="Path to Ys X: Proud Nordics root directory")
-parser.add_argument("--out-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "release"), help="Output directory for release ZIP")
-args = parser.parse_args()
-
-if not args.game_dir:
-    raise SystemExit("Please pass --game-dir <path> or set YSX_GAME_DIR.")
-
-GAME_ROOT = os.path.abspath(args.game_dir)
+GAME_ROOT = r"D:\SteamLibrary\steamapps\common\Ys X Proud Nordics"
 MOD_ROOT = os.path.join(GAME_ROOT, "YsX PN Mod")
-RELEASE_DIR = os.path.abspath(args.out_dir)
+RELEASE_DIR = os.path.join(GAME_ROOT, "_cn_work", "release")
 OUT_ZIP = os.path.join(RELEASE_DIR, "YsX_PN_Mod_Manager_v1.0.zip")
 
 # Release ZIP excludes zh_cn localization mod and disables optional plugins by default
@@ -21,6 +12,7 @@ DEFAULT_MODS_CFG = (
     "# Ys X Proud Nordics MOD Manager config (1=enabled, 0=disabled)\r\n"
     "dana_karja=0\r\n"
     "exp_hud=0\r\n"
+    "god_mode=0\r\n"
     "one_hit_999999=0\r\n"
 )
 README_TXT = (
@@ -33,8 +25,9 @@ README_TXT = (
     "\r\n"
     "内置示例 MOD（默认关闭）：\r\n"
     "- dana_karja      ：丹娜替换卡嘉模型（含 plugin.dll 与运行时挂点偏移）\r\n"
-    "- exp_hud         ：实时经验显示插件（AddExp Hook）\r\n"
-    "- one_hit_999999  ：一刀999999（支持 F8 实时热开关）\r\n"
+    "- exp_hud         ：实时经验条 HUD 插件（SetExpBarRatio Hook）\r\n"
+    "- god_mode        ：玩家无敌（拦截直接伤害、即死与中毒/燃烧等 DoT，支持 F8 实时热开关）\r\n"
+    "- one_hit_999999  ：一刀999999（含破甲999999，支持 F8 实时热开关）\r\n"
     "\r\n"
     "说明：本发布包不包含任何汉化包（zh_cn），如需挂载汉化或其他 MOD，放入 \"YsX PN Mod\\mods\\<mod_id>\\\" 即可。\r\n"
 )
@@ -76,7 +69,7 @@ def main() -> None:
     print(f"[OK] Packed {OUT_ZIP}")
     print(f"     Files: {file_count} | Size: {size_mb:.2f} MB")
     print("     Excluded: zh_cn/, logs/, local mods.cfg")
-    print("     Default mods.cfg: dana_karja=0, one_hit_999999=0")
+    print("     Default mods.cfg: dana_karja=0, exp_hud=0, god_mode=0, one_hit_999999=0")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,6 @@
 #include <initializer_list>
 #include <mutex>
 #include <string>
-#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -28,7 +27,6 @@ FindNodeFn g_find_node = nullptr;
 std::atomic<uint32_t> g_dana_enabled{0};
 std::atomic<bool> g_attach_hook_ok{false};
 std::atomic<bool> g_sync_hook_ok{false};
-std::atomic<uint32_t> g_sync_hit_logs{0};
 
 struct AttachPairAtomic {
     std::atomic<uintptr_t> parent_node{0};
@@ -40,7 +38,6 @@ std::mutex g_state_mtx;
 AttachPairAtomic g_karja_pairs[kMaxPairs]{};
 std::atomic<size_t> g_karja_pair_count{0};
 size_t g_karja_pair_cursor = 0;
-std::unordered_set<uintptr_t> g_seen_rh_log;
 
 bool FileExists(const std::string& path) {
     DWORD attr = GetFileAttributesA(path.c_str());
@@ -175,24 +172,6 @@ extern "C" void __cdecl Dana_OnAttachNodeResolved(void* parent_node, void* paren
         RecordKarjaPair(reinterpret_cast<uintptr_t>(parent_node),
                         reinterpret_cast<uintptr_t>(child_model));
     }
-
-    bool should_log = false;
-    {
-        std::lock_guard<std::mutex> lk(g_state_mtx);
-        if (g_seen_rh_log.size() < 48 &&
-            g_seen_rh_log.insert(reinterpret_cast<uintptr_t>(parent_node)).second) {
-            should_log = true;
-        }
-    }
-    if (should_log && g_api && g_api->log_info) {
-        const char* role = is_karja_dana ? "KARJA_DANA" : (has_saya ? "ADOL" : "OTHER");
-        char msg[220]{};
-        std::snprintf(msg, sizeof(msg),
-                      "role=%s belt=%d saya=%d pnode=%p child=%p tracked=%d",
-                      role, has_belt ? 1 : 0, has_saya ? 1 : 0,
-                      parent_node, child_model, is_karja_dana ? 1 : 0);
-        g_api->log_info("DANA", "RH_ID", msg);
-    }
 }
 
 // Called every frame from SyncOneAttachment (0x074B891) right after loading parent_node->M_world
@@ -208,23 +187,9 @@ extern "C" void __cdecl Dana_OnSyncWorldMatrix(void* att, float* stack_mat) {
     if (!IsKarjaPair(parent_node, child_model)) return;
 
     // Row-major 4x4: row0=X basis [0..2], row1=Y basis [4..6], row2=Z basis [8..10], pos=[12..14]
-    const float bx = stack_mat[12];
-    const float by = stack_mat[13];
-    const float bz = stack_mat[14];
     stack_mat[12] += stack_mat[0] * kAxeShiftX + stack_mat[4] * kAxeShiftY + stack_mat[8]  * kAxeShiftZ;
     stack_mat[13] += stack_mat[1] * kAxeShiftX + stack_mat[5] * kAxeShiftY + stack_mat[9]  * kAxeShiftZ;
     stack_mat[14] += stack_mat[2] * kAxeShiftX + stack_mat[6] * kAxeShiftY + stack_mat[10] * kAxeShiftZ;
-
-    const uint32_t cnt = g_sync_hit_logs.fetch_add(1, std::memory_order_relaxed);
-    if (cnt < 8 && g_api && g_api->log_info) {
-        char msg[240]{};
-        std::snprintf(msg, sizeof(msg),
-                      "pnode=%p child=%p wpos=(%.4f,%.4f,%.4f)->(%.4f,%.4f,%.4f)",
-                      reinterpret_cast<void*>(parent_node),
-                      reinterpret_cast<void*>(child_model),
-                      bx, by, bz, stack_mat[12], stack_mat[13], stack_mat[14]);
-        g_api->log_info("DANA", "SYNC_HIT", msg);
-    }
 }
 
 bool Install6ByteDynamicStub(const YsXModHostAPI* api, uintptr_t hook_addr,
@@ -450,7 +415,7 @@ bool InstallHooks(const YsXModHostAPI* api) {
 } // namespace
 
 extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
-    if (!api || api->struct_size < sizeof(YsXModHostAPI) || api->api_version != YSX_MOD_PLUGIN_API_VERSION) {
+    if (!api || api->struct_size < offsetof(YsXModHostAPI, register_present_callback) || api->api_version < 1u) {
         return 0;
     }
     g_api = api;
