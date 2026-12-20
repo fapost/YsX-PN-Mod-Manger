@@ -1,4 +1,4 @@
-#include "chs_mod_plugin.h"
+#include "ysx_mod_plugin.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -39,13 +39,24 @@ AttachPairAtomic g_karja_pairs[kMaxPairs]{};
 std::atomic<size_t> g_karja_pair_count{0};
 size_t g_karja_pair_cursor = 0;
 
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
 bool FileExists(const std::string& path) {
-    DWORD attr = GetFileAttributesA(path.c_str());
+    const std::wstring wp = Utf8ToWide(path);
+    if (wp.empty()) return false;
+    DWORD attr = GetFileAttributesW(wp.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-void CheckOverrideAssets(const YsXModHostAPI* api) {
-    if (!api || !api->mod_dir || !api->log_info || !api->log_warn) return;
+bool CheckOverrideAssets(const YsXModHostAPI* api) {
+    if (!api || !api->mod_dir || !api->log_info || !api->log_warn) return false;
     const std::string base = std::string(api->mod_dir) + "override\\";
     const char* kRequired[] = {
         "asset\\common\\model\\c0010.mdl",
@@ -74,6 +85,7 @@ void CheckOverrideAssets(const YsXModHostAPI* api) {
     std::snprintf(summary, sizeof(summary),
                   "dana_karja assets=%d/%d (enabled=%u)", ok_cnt, total, g_dana_enabled.load());
     api->log_info("DANA", "ASSETS", summary);
+    return ok_cnt == total;
 }
 
 bool IsReadableRange(const void* ptr, size_t len) {
@@ -89,13 +101,31 @@ bool IsReadableRange(const void* ptr, size_t len) {
 }
 
 void RecordKarjaPair(uintptr_t parent_node, uintptr_t child_model) {
+    if (parent_node == 0 || child_model == 0) return;
     std::lock_guard<std::mutex> lk(g_state_mtx);
     const size_t count = g_karja_pair_count.load(std::memory_order_relaxed);
+    // Sweep ALL stale entries sharing parent_node or child_model, and track the first reusable/empty slot.
+    size_t target_slot = kMaxPairs;
     for (size_t i = 0; i < count; ++i) {
-        if (g_karja_pairs[i].parent_node.load(std::memory_order_relaxed) == parent_node &&
-            g_karja_pairs[i].child_model.load(std::memory_order_relaxed) == child_model) {
-            return;
+        const uintptr_t p = g_karja_pairs[i].parent_node.load(std::memory_order_relaxed);
+        const uintptr_t c = g_karja_pairs[i].child_model.load(std::memory_order_relaxed);
+        if (p == 0 && c == 0) {
+            if (target_slot == kMaxPairs) target_slot = i;
+            continue;
         }
+        if (p == parent_node || c == child_model) {
+            if (target_slot == kMaxPairs) {
+                target_slot = i;
+            } else {
+                g_karja_pairs[i].parent_node.store(0, std::memory_order_release);
+                g_karja_pairs[i].child_model.store(0, std::memory_order_release);
+            }
+        }
+    }
+    if (target_slot < kMaxPairs) {
+        g_karja_pairs[target_slot].parent_node.store(parent_node, std::memory_order_release);
+        g_karja_pairs[target_slot].child_model.store(child_model, std::memory_order_release);
+        return;
     }
     if (count < kMaxPairs) {
         g_karja_pairs[count].parent_node.store(parent_node, std::memory_order_relaxed);
@@ -108,7 +138,23 @@ void RecordKarjaPair(uintptr_t parent_node, uintptr_t child_model) {
     }
 }
 
+void EvictKarjaPair(uintptr_t parent_node, uintptr_t child_model) {
+    const size_t count = g_karja_pair_count.load(std::memory_order_acquire);
+    if (count == 0) return;
+    std::lock_guard<std::mutex> lk(g_state_mtx);
+    const size_t cur = g_karja_pair_count.load(std::memory_order_relaxed);
+    for (size_t i = 0; i < cur; ++i) {
+        const uintptr_t p = g_karja_pairs[i].parent_node.load(std::memory_order_relaxed);
+        const uintptr_t c = g_karja_pairs[i].child_model.load(std::memory_order_relaxed);
+        if ((parent_node && p == parent_node) || (child_model && c == child_model)) {
+            g_karja_pairs[i].parent_node.store(0, std::memory_order_release);
+            g_karja_pairs[i].child_model.store(0, std::memory_order_release);
+        }
+    }
+}
+
 bool IsKarjaPair(uintptr_t parent_node, uintptr_t child_model) {
+    if (parent_node == 0 || child_model == 0) return false;
     const size_t count = g_karja_pair_count.load(std::memory_order_acquire);
     if (count == 0) return false;
     for (size_t i = 0; i < count; ++i) {
@@ -119,8 +165,6 @@ bool IsKarjaPair(uintptr_t parent_node, uintptr_t child_model) {
     }
     return false;
 }
-
-thread_local const char* g_tls_parent_node_name = nullptr;
 
 void ExtractAsciiName(const void* ptr, char* out_buf, size_t out_sz) {
     out_buf[0] = '\0';
@@ -135,43 +179,30 @@ void ExtractAsciiName(const void* ptr, char* out_buf, size_t out_sz) {
     out_buf[i] = '\0';
 }
 
-// Called from trampoline at AttachChildModel+0x52 (0x074B212), right before call FindNode
-extern "C" void __cdecl Dana_OnBeforeFindNode(const char* parent_node_name, void* parent_scene,
-                                              void* child_model, const char* child_node_name) {
-    g_tls_parent_node_name = parent_node_name;
-    (void)parent_scene;
-    (void)child_model;
-    (void)child_node_name;
-}
-
-// Called from trampoline at AttachChildModel+0x5D (0x074B21D), right after call FindNode
-// Identifies Karja/Dana RightHand_Point attachments ONLY (never writes to scene node memory).
-extern "C" void __cdecl Dana_OnAttachNodeResolved(void* parent_node, void* parent_scene,
-                                                  void* child_model, const char* child_node_name) {
-    const char* parent_node_name = g_tls_parent_node_name;
-    g_tls_parent_node_name = nullptr;
-    (void)child_node_name;
-
-    if (!parent_node || !parent_scene || !child_model || !g_find_node) return;
-    if (!IsReadableRange(parent_scene, 0x50)) return;
-
-    char pname[48]{};
-    ExtractAsciiName(parent_node_name, pname, sizeof(pname));
-    if (std::strcmp(pname, "RightHand_Point") != 0) return;
-
-    void* root_node = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(parent_scene) + 0x48);
-    if (!root_node || !IsReadableRange(root_node, 0x40)) return;
-
-    // Karja/Dana: has "Null_BeltD01_Point_Scale", no "Null_Saya_Sword_Anm"
-    // Adol:       has "Null_Saya_Sword_Anm",      no "Null_BeltD01_Point_Scale"
-    const bool has_belt = (g_find_node(root_node, "Null_BeltD01_Point_Scale") != nullptr);
-    const bool has_saya = (g_find_node(root_node, "Null_Saya_Sword_Anm") != nullptr);
-    const bool is_karja_dana = (has_belt && !has_saya);
-
-    if (is_karja_dana) {
-        RecordKarjaPair(reinterpret_cast<uintptr_t>(parent_node),
-                        reinterpret_cast<uintptr_t>(child_model));
+// Tail-called directly from `call FindNode` at AttachChildModel+0x57 (0x074B217).
+// Preserves exact Win64 ABI and leaves the `je +0x0E` target at 0x074B21F untouched.
+extern "C" void* __fastcall Dana_WrappedFindNode(void* root_node, const char* parent_node_name,
+                                                 void* parent_scene, void* child_model) {
+    void* parent_node = g_find_node ? g_find_node(root_node, parent_node_name) : nullptr;
+    if (parent_node && parent_node_name && parent_scene && child_model && g_find_node) {
+        char pname[48]{};
+        ExtractAsciiName(parent_node_name, pname, sizeof(pname));
+        if (std::strcmp(pname, "RightHand_Point") == 0 && root_node && IsReadableRange(root_node, 0x40)) {
+            // Karja/Dana: has "Null_BeltD01_Point_Scale", no "Null_Saya_Sword_Anm"
+            // Adol:       has "Null_Saya_Sword_Anm",      no "Null_BeltD01_Point_Scale"
+            const bool has_belt = (g_find_node(root_node, "Null_BeltD01_Point_Scale") != nullptr);
+            const bool has_saya = (g_find_node(root_node, "Null_Saya_Sword_Anm") != nullptr);
+            if (has_belt && !has_saya) {
+                RecordKarjaPair(reinterpret_cast<uintptr_t>(parent_node),
+                                reinterpret_cast<uintptr_t>(child_model));
+            } else {
+                // Non-Karja character reusing a previously freed node/model address -> evict stale cache entry.
+                EvictKarjaPair(reinterpret_cast<uintptr_t>(parent_node),
+                               reinterpret_cast<uintptr_t>(child_model));
+            }
+        }
     }
+    return parent_node;
 }
 
 // Called every frame from SyncOneAttachment (0x074B891) right after loading parent_node->M_world
@@ -190,77 +221,6 @@ extern "C" void __cdecl Dana_OnSyncWorldMatrix(void* att, float* stack_mat) {
     stack_mat[12] += stack_mat[0] * kAxeShiftX + stack_mat[4] * kAxeShiftY + stack_mat[8]  * kAxeShiftZ;
     stack_mat[13] += stack_mat[1] * kAxeShiftX + stack_mat[5] * kAxeShiftY + stack_mat[9]  * kAxeShiftZ;
     stack_mat[14] += stack_mat[2] * kAxeShiftX + stack_mat[6] * kAxeShiftY + stack_mat[10] * kAxeShiftZ;
-}
-
-bool Install6ByteDynamicStub(const YsXModHostAPI* api, uintptr_t hook_addr,
-                             const uint8_t expected[6], void* callback_fn,
-                             bool rcx_from_rax, bool rcx_from_r8, const char* tag) {
-    if (std::memcmp(reinterpret_cast<const void*>(hook_addr), expected, 6) != 0) {
-        if (api->log_warn) api->log_warn("DANA", tag, "Unexpected bytes at hook site.");
-        return false;
-    }
-    uint8_t* stub = static_cast<uint8_t*>(api->alloc_near_exec(hook_addr, 4096));
-    if (!stub) {
-        if (api->log_warn) api->log_warn("DANA", tag, "Could not allocate near RWX trampoline.");
-        return false;
-    }
-    const int64_t rel = static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub)) -
-                        static_cast<int64_t>(hook_addr + 5);
-    if (rel < INT32_MIN || rel > INT32_MAX) {
-        if (api->log_warn) api->log_warn("DANA", tag, "Trampoline rel32 out of range.");
-        return false;
-    }
-
-    std::vector<uint8_t> code;
-    auto emit = [&](std::initializer_list<uint8_t> bytes) { code.insert(code.end(), bytes); };
-    auto emit_u64 = [&](uint64_t v) {
-        for (int i = 0; i < 8; ++i) code.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
-    };
-
-    emit({0x9C});                                           // pushfq
-    emit({0x50, 0x51, 0x52});                               // push rax, rcx, rdx
-    emit({0x41, 0x50, 0x41, 0x51, 0x41, 0x52, 0x41, 0x53}); // push r8, r9, r10, r11
-    emit({0x55});                                           // push rbp
-    emit({0x48, 0x89, 0xE5});                               // mov rbp, rsp
-    emit({0x48, 0x83, 0xE4, 0xF0});                         // and rsp, -16
-    emit({0x48, 0x83, 0xEC, 0x20});                         // sub rsp, 0x20
-    if (rcx_from_rax) {
-        emit({0x48, 0x89, 0xC1});                           // mov rcx, rax
-    } else if (rcx_from_r8) {
-        emit({0x4C, 0x89, 0xC1});                           // mov rcx, r8
-    }
-    emit({0x48, 0x89, 0xFA});                               // mov rdx, rdi
-    emit({0x49, 0x89, 0xF0});                               // mov r8, rsi
-    emit({0x49, 0x89, 0xD9});                               // mov r9, rbx
-    emit({0x48, 0xB8});
-    emit_u64(static_cast<uint64_t>(reinterpret_cast<uintptr_t>(callback_fn)));
-    emit({0xFF, 0xD0});                                     // call rax
-    emit({0x48, 0x89, 0xEC});                               // mov rsp, rbp
-    emit({0x5D});                                           // pop rbp
-    emit({0x41, 0x5B, 0x41, 0x5A, 0x41, 0x59, 0x41, 0x58}); // pop r11, r10, r9, r8
-    emit({0x5A, 0x59, 0x58});                               // pop rdx, rcx, rax
-    emit({0x9D});                                           // popfq
-
-    for (int i = 0; i < 6; ++i) code.push_back(expected[i]);
-    emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});             // jmp qword ptr [rip+0]
-    emit_u64(static_cast<uint64_t>(hook_addr + 6));
-
-    std::memcpy(stub, code.data(), code.size());
-    FlushInstructionCache(GetCurrentProcess(), stub, code.size());
-
-    DWORD old_prot = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(hook_addr), 6, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        if (api->log_warn) api->log_warn("DANA", tag, "VirtualProtect failed.");
-        return false;
-    }
-    uint8_t patch[6] = {0xE9, 0, 0, 0, 0, 0x90};
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    std::memcpy(patch + 1, &rel32, 4);
-    std::memcpy(reinterpret_cast<void*>(hook_addr), patch, sizeof(patch));
-    DWORD dummy = 0;
-    VirtualProtect(reinterpret_cast<void*>(hook_addr), 6, old_prot, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(hook_addr), 6);
-    return true;
 }
 
 bool InstallSyncMatrixHook(const YsXModHostAPI* api) {
@@ -382,31 +342,90 @@ bool InstallHooks(const YsXModHostAPI* api) {
             return false;
         }
 
+        const uintptr_t call_site = base_addr + 6;
+        if (*reinterpret_cast<const uint8_t*>(call_site) != 0xE8) {
+            if (api->log_warn) api->log_warn("DANA", "PROBE_CALL", "Expected E8 call FindNode at base+6.");
+            return false;
+        }
         int32_t fn_rel = 0;
-        std::memcpy(&fn_rel, reinterpret_cast<const void*>(base_addr + 7), 4);
-        const uintptr_t fn_addr = base_addr + 11 + static_cast<int64_t>(fn_rel);
+        std::memcpy(&fn_rel, reinterpret_cast<const void*>(call_site + 1), 4);
+        const uintptr_t fn_addr = call_site + 5 + static_cast<int64_t>(fn_rel);
         g_find_node = reinterpret_cast<FindNodeFn>(fn_addr);
 
-        const uint8_t exp_before[6] = {0x49, 0x8B, 0xD0, 0x48, 0x8B, 0xCD};
-        const uint8_t exp_after[6]  = {0x48, 0x8B, 0xE8, 0x48, 0x85, 0xED};
-        const bool ok1 = Install6ByteDynamicStub(api, base_addr, exp_before,
-                                                 reinterpret_cast<void*>(&Dana_OnBeforeFindNode),
-                                                 false, true, "PROBE_BEFORE");
-        const bool ok2 = Install6ByteDynamicStub(api, base_addr + 11, exp_after,
-                                                 reinterpret_cast<void*>(&Dana_OnAttachNodeResolved),
-                                                 true, false, "PROBE_AFTER");
-        if (ok1 && ok2) {
-            g_attach_hook_ok.store(true);
-            if (api->log_info) {
-                char msg[160]{};
-                std::snprintf(msg, sizeof(msg),
-                              "AttachResolve ID hooks @ 0x%llX & 0x%llX, FindNode @ 0x%llX",
-                              static_cast<unsigned long long>(base_addr),
-                              static_cast<unsigned long long>(base_addr + 11),
-                              static_cast<unsigned long long>(fn_addr));
-                api->log_info("DANA", "ATTACH_HOOK_OK", msg);
-            }
+        // Patch ONLY the 4-byte rel32 of `call FindNode` (0x74B217..0x74B21B),
+        // keeping the `je +0x0E` branch target at 0x74B21F (test rbp, rbp) 100% intact.
+        uint8_t* stub = static_cast<uint8_t*>(api->alloc_near_exec(call_site, 64));
+        if (!stub) {
+            if (api->log_warn) api->log_warn("DANA", "PROBE_CALL", "Could not allocate near RWX stub.");
+            return false;
         }
+        const int64_t rel = static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub)) -
+                            static_cast<int64_t>(call_site + 5);
+        if (rel < INT32_MIN || rel > INT32_MAX) {
+            if (api->log_warn) api->log_warn("DANA", "PROBE_CALL", "Call wrapper stub rel32 out of range.");
+            return false;
+        }
+
+        const uint64_t target_fn = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&Dana_WrappedFindNode));
+        size_t sp = 0;
+        stub[sp++] = 0x49; stub[sp++] = 0x89; stub[sp++] = 0xF8; // mov r8, rdi (parent_scene)
+        stub[sp++] = 0x49; stub[sp++] = 0x89; stub[sp++] = 0xF1; // mov r9, rsi (child_model)
+        stub[sp++] = 0x48; stub[sp++] = 0xB8;                    // mov rax, &Dana_WrappedFindNode
+        std::memcpy(stub + sp, &target_fn, 8); sp += 8;
+        stub[sp++] = 0xFF; stub[sp++] = 0xE0;                    // jmp rax (tail-call)
+        DWORD old_sp = 0;
+        VirtualProtect(stub, 64, PAGE_EXECUTE_READ, &old_sp);
+        FlushInstructionCache(GetCurrentProcess(), stub, sp);
+
+        int32_t orig_rel = 0;
+        std::memcpy(&orig_rel, reinterpret_cast<const void*>(call_site + 1), 4);
+
+        DWORD old_prot = 0;
+        if (!VirtualProtect(reinterpret_cast<void*>(call_site + 1), 4, PAGE_EXECUTE_READWRITE, &old_prot)) {
+            if (api->log_warn) api->log_warn("DANA", "PROBE_CALL", "VirtualProtect failed on call FindNode.");
+            return false;
+        }
+        const int32_t new_rel = static_cast<int32_t>(rel);
+        std::memcpy(reinterpret_cast<void*>(call_site + 1), &new_rel, 4);
+        DWORD dummy = 0;
+        VirtualProtect(reinterpret_cast<void*>(call_site + 1), 4, old_prot, &dummy);
+        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(call_site + 1), 4);
+
+        g_attach_hook_ok.store(true);
+        if (api->log_info) {
+            char msg[160]{};
+            std::snprintf(msg, sizeof(msg),
+                          "Hooked AttachChildModel call FindNode @ 0x%llX -> orig 0x%llX",
+                          static_cast<unsigned long long>(call_site),
+                          static_cast<unsigned long long>(fn_addr));
+            api->log_info("DANA", "ATTACH_HOOK_OK", msg);
+        }
+
+        if (!InstallSyncMatrixHook(api)) {
+            bool rb_ok = false;
+            DWORD rb_prot = 0;
+            if (VirtualProtect(reinterpret_cast<void*>(call_site + 1), 4, PAGE_EXECUTE_READWRITE, &rb_prot)) {
+                std::memcpy(reinterpret_cast<void*>(call_site + 1), &orig_rel, 4);
+                DWORD rb_dummy = 0;
+                const BOOL prot_ok = VirtualProtect(reinterpret_cast<void*>(call_site + 1), 4, rb_prot, &rb_dummy);
+                const BOOL flush_ok = FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(call_site + 1), 4);
+                int32_t verify_rel = 0;
+                std::memcpy(&verify_rel, reinterpret_cast<const void*>(call_site + 1), 4);
+                rb_ok = (prot_ok && flush_ok && verify_rel == orig_rel);
+            }
+            g_attach_hook_ok.store(false);
+            if (rb_ok) {
+                if (api->log_warn) {
+                    api->log_warn("DANA", "ATTACH_ROLLBACK_OK", "Rolled back and verified call FindNode patch after SyncMatrixHook failed.");
+                }
+            } else {
+                if (api->log_error) {
+                    api->log_error("DANA", "ATTACH_ROLLBACK_FAIL", "Failed to roll back or verify call FindNode patch!", 0);
+                }
+            }
+            return false;
+        }
+        return true;
     }
 
     return InstallSyncMatrixHook(api);
@@ -419,23 +438,61 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
         return 0;
     }
     g_api = api;
-    g_dana_enabled.store(api->initial_enabled ? 1u : 0u);
-    CheckOverrideAssets(api);
-    InstallHooks(api);
-    return 1;
-}
-
-extern "C" __declspec(dllexport) void YsXMod_OnToggle(int enabled) {
-    const bool en = (enabled != 0);
-    g_dana_enabled.store(en ? 1u : 0u);
-    if (g_api && g_api->log_info) {
-        char msg[96]{};
-        std::snprintf(msg, sizeof(msg), "enabled=%d (live stack-matrix hook)", en ? 1 : 0);
-        g_api->log_info("DANA", "TOGGLE", msg);
+    const bool active_this_session = (api->initial_enabled != 0);
+    g_dana_enabled.store(active_this_session ? 1u : 0u);
+    const bool assets_ok = CheckOverrideAssets(api);
+    if (!active_this_session) {
+        // 禁用时不安装挂点 Hook，彻底避免禁用状态仍执行挂点识别及热切换不同步
+        if (api->log_info) {
+            api->log_info("DANA", "INIT_DISABLED", "dana_karja disabled at startup; hooks skipped (requires restart when enabled).");
+        }
+        return 1;
     }
+    auto report_fail = [&](const char* reason) {
+        if (api->api_version >= 5u &&
+            api->struct_size >= offsetof(YsXModHostAPI, report_status) + sizeof(api->report_status) &&
+            api->report_status) {
+            api->report_status(api->mod_id, YSX_MOD_STATUS_FAILED, reason);
+        }
+    };
+    if (api->api_version >= 5u &&
+        api->struct_size >= offsetof(YsXModHostAPI, host_cap_flags) + sizeof(api->host_cap_flags) &&
+        (api->host_cap_flags & YSX_HOST_CAP_VFS) == 0) {
+        if (api->log_warn) {
+            api->log_warn("DANA", "INIT_FAIL_VFS", "Host VFS capability unavailable; refusing to hook dana_karja.");
+        }
+        report_fail("VFS不可用");
+        return 0;
+    }
+    if (!assets_ok) {
+        if (api->log_warn) {
+            api->log_warn("DANA", "INIT_FAIL_ASSETS", "Missing required dana_karja override assets; refusing to hook.");
+        }
+        report_fail("资源缺失");
+        return 0;
+    }
+    const bool sync_ok = InstallHooks(api);
+    if (!g_attach_hook_ok.load() || !sync_ok) {
+        if (api->log_warn) {
+            api->log_warn("DANA", "INIT_FAIL_HOOK", "dana_karja attachment/sync hooks incomplete.");
+        }
+        report_fail("Hook失败");
+        return 0;
+    }
+    return 1;
 }
 
 extern "C" __declspec(dllexport) void YsXMod_Shutdown(void) {
     g_dana_enabled.store(0u);
+    {
+        std::lock_guard<std::mutex> lk(g_state_mtx);
+        const size_t count = g_karja_pair_count.load(std::memory_order_relaxed);
+        for (size_t i = 0; i < count; ++i) {
+            g_karja_pairs[i].parent_node.store(0, std::memory_order_release);
+            g_karja_pairs[i].child_model.store(0, std::memory_order_release);
+        }
+        g_karja_pair_count.store(0, std::memory_order_release);
+        g_karja_pair_cursor = 0;
+    }
     g_api = nullptr;
 }

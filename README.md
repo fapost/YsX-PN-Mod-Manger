@@ -1,123 +1,111 @@
-项目效果：含游戏汉化，dana替换序章卡嘉替mod，一刀秒杀，非流程内热切换人物mod演示，本项目不提供汉化文件，请去百度伊苏吧寻找相关资源。 
+[English](README.en.md) | **简体中文**
+
+项目效果演示（视频含第三方展示内容，本仓库仅提供纯通用 MOD 管理器框架与示例插件源码）：
 https://www.bilibili.com/video/BV18MUizWEGW
-# YsX PN Mod Manager
 
-面向 *Ys X: Proud Nordics*（Steam / NIS America 版）的**零覆盖侧载宿主 + 模块化 MOD 管理器**。
+# YsX PN Mod Manager (v1.6)
 
-通过 `winmm.dll` 代理注入与 `YsX PN Mod\mods\<id>\` 目录结构，在不修改 `ysx_pn.exe`、`*.p3a` 或任何原版游戏文件的前提下，提供散文件覆盖、运行时 AOB Hook、`F8` DX11 可视化开关面板以及插件 API（遵循 **1 MOD = 1 可选 `plugin.dll`** 架构）。
+面向 *Ys X: Proud Nordics*（Steam / NIS America 版）的**零覆盖侧载宿主 + 独立核心 MOD 管理器**。
 
-> **声明**：本仓库**仅包含纯源码、构建脚本与技术文档**，不包含任何游戏原始资产、二进制文件或汉化包。
+采用**三层解耦架构**：轻量 `winmm.dll` 代理引导层（仅导入 `kernel32.dll`）→ 核心 `mod_manager\plugin.dll`（Core ABI v1，强加载不可禁用）→ 独立子插件 DLL（Plugin SDK API v6，遵循 **1 MOD = 1 可选 `plugin.dll`**），在不修改 `ysx_pn.exe`、`*.p3a` 或任何原版游戏文件的前提下，提供统一优先级 VFS 散文件覆盖、运行时 AOB Hook 以及支持中/英/日三语自动识别的 `F8` DX11 可视化管理面板。
 
----
+> **声明**：本仓库**仅包含纯源码、独立构建脚本与技术文档**，不包含任何游戏原始资产、二进制文件或第三方本地化资源。
 
 ## 目录结构
 
 ```text
 YsX-PN-Mod-Manger/
+├── sdk/
+│   ├── ysx_core_abi.h        # 独立 Core ABI v1（YsXCore_GetABIVersion / YsXCore_BootstrapV1 / YsXCore_Shutdown）
+│   ├── ysx_mod_plugin.h      # 独立插件 C ABI 头文件（YsXModHostAPI v6，含回调线程约束）
+│   └── ysx_overlay_quad.h    # 纯头文件 D3D11 叠加层工具（QuadPipeline / 动态纹理 / D3D11StateGuard）
 ├── src/
-│   ├── winmm_proxy.cpp       # winmm.dll 侧载入口与 23 个系统导出转发
+│   ├── winmm_proxy.cpp       # 轻量代理 + 29 个 WINMM 转发 + 核心身份硬编码 + bootstrap.log 引导日志与看门狗
 │   ├── winmm.def             # 导出符号定义
-│   ├── aob_scanner.cpp       # 严格唯一特征码扫描（仅命中 1 次时生效）与日志
-│   ├── chs_mod_core.h        # 宿主核心接口（路径统一指向 YsX PN Mod\）
-│   ├── chs_mod_plugin.h      # 插件 API 定义（YsXModHostAPI）
-│   ├── overlay_quad.h        # 纯头文件 D3D11 叠加层公共工具（QuadPipeline / 动态纹理 / D3D11StateGuard）
-│   ├── mod_manager.cpp       # MOD 发现、mods.cfg、F8 DX11 面板、暂停/输入拦截、IAT Hook
-│   └── lang_hooks.cpp        # 独立语言槽位（enum=7）、VFS 散文件覆盖与 SetText 实时替换框架
+│   ├── aob_scanner.cpp       # 严格唯一特征码扫描（仅命中 1 次时生效）与宽字符日志
+│   ├── chs_mod_core.h        # 核心宿主内部接口（v1.6，原子 Overlay 能力状态）
+│   ├── vfs_hooks.cpp         # 通用 FileStream::Open VFS 挂钩（全语言生效、SEH 安全拷贝）
+│   └── mod_manager.cpp       # 核心管理器：发现、依赖/循环校验、VFS 冲突审计、串行插件分发器、三语 F8 面板与暂停隔离
 ├── plugins/
-│   ├── dana_karja/           # 示例插件：模型替换 + 每帧栈矩阵挂点微调
-│   ├── exp_hud/              # 示例插件：实时经验条 HUD（SetExpBarRatio Hook + overlay_quad.h）
-│   ├── god_mode/             # 示例插件：玩家无敌（直接伤害/即死/DoT 三点拦截，F8 实时热开关）
+│   ├── mod_manager/          # 核心 MOD 清单（含中/英/日简介；核心身份与锁定权限由 winmm.dll 硬编码下发）
+│   ├── dana_karja/           # 示例插件：模型替换 + 每帧栈矩阵挂点微调（hot_toggle=0）
+│   ├── exp_hud/              # 示例插件：实时经验条 HUD（requires_overlay=1 + 宽屏 16:9 适配）
+│   ├── god_mode/             # 示例插件：玩家无敌（直接伤害/即死/DoT 三点拦截 + 降级状态回报）
 │   └── one_hit_999999/       # 示例插件：运行时一刀999999（含破甲 999999，F8 实时热开关）
 ├── scripts/
-│   ├── build_plugins_and_winmm.ps1     # 编译并部署宿主与全部插件 DLL
-│   └── package_mod_manager_release.py  # 打包无汉化版 MOD 管理器 Release ZIP
+│   ├── build.ps1             # 仓库独立构建脚本（相对路径，自动定位 VS，自动发现 plugins/）
+│   ├── install.ps1           # 部署脚本（通过 -GameDir 指定游戏目录，支持 -CoreOnly）
+│   ├── package.ps1           # Release ZIP 打包脚本
+│   └── verify.py             # 自动验证脚本（支持 --mode core / installed）
 ├── docs/
-│   └── AGENT_GUIDE.md        # Hook 地址、AOB、结构体偏移与避坑指南
-└── PROGRESS.md               # 开发进度记录
+│   ├── AGENT_GUIDE.md        # 维护手册（中文）：Hook 地址、AOB、结构体偏移与避坑指南
+│   └── AGENT_GUIDE.en.md     # Maintenance Guide (English)
+├── PROGRESS.md               # 开发进度记录（中文）
+├── PROGRESS.en.md            # Development Progress (English)
+├── README.md                 # 项目说明（中文）
+└── README.en.md              # Project README (English)
 ```
 
 运行时的游戏目录布局：
 
 ```text
 <游戏根目录>/
-├── winmm.dll
+├── winmm.dll                 # 轻量代理引导层（后续升级 Manager 或插件无需重新编译代理）
 └── YsX PN Mod/
-    ├── logs/                 # 运行日志（chs_mod.log，每次启动自动清空重写）
-    ├── mods.cfg              # 各 MOD 开关配置（1=启用，0=关闭）
+    ├── logs/
+    │   ├── bootstrap.log     # 代理层每次启动刷新的独立引导/ABI/超时诊断日志
+    │   └── chs_mod.log       # 核心管理器与插件运行日志
+    ├── mods.cfg              # 界面语言偏好（ui_lang）与各 MOD 开关配置（1=启用，0=关闭；原子落盘写入）
     └── mods/
-        ├── <mod_id>/
-        │   ├── mod.ini       # 名称（name=）、描述（desc=/description=）与默认开关（default_enabled=）
-        │   ├── plugin.dll    # 可选：动态 Hook 插件
-        │   └── override/     # 可选：按游戏相对路径组织的覆盖资源
-        ├── dana_karja/
-        ├── exp_hud/
-        ├── god_mode/
-        └── one_hit_999999/
+        ├── mod_manager/      # 核心宿主 MOD（强制常驻，不可禁用）
+        │   ├── mod.ini
+        │   └── plugin.dll
+        └── <mod_id>/
+            ├── mod.ini       # name/desc（支持 _zh/_en/_ja 后缀）、provides_lang、priority、hot_toggle、requires 等
+            ├── plugin.dll    # 可选：动态 Hook 插件（编译仅依赖 sdk/）
+            └── override/     # 可选：按游戏相对路径组织的覆盖资源
 ```
 
----
+## 核心特性
 
-## 目前已打通的能力
+- **三层解耦 + 独立 Core ABI v1（v1.6 正式基线）**
+  - `winmm.dll` 零图形/UI/Shell 依赖（仅导入 `kernel32.dll`），完整转发 29 个 `WINMM.dll` 符号，在 `GetStartupInfoW` 同步于主线程引导 `mod_manager\plugin.dll`，每次启动刷新独立 `bootstrap.log` 记录 `[BOOT_BEGIN]` → `[CORE_ABI_OK]` → `[CORE_READY]` 链路。
+  - 核心模块身份由 `winmm.dll` 硬编码并通过版本化入口 `YsXCore_GetABIVersion` + `YsXCore_BootstrapV1` 下发，普通 MOD 无法在 `mod.ini` 中伪造 `locked=1` 权限；移除无版本号旧导出，彻底杜绝新旧 ABI 混装误调用。
+- **统一优先级 VFS 与跨 MOD 冲突审计**
+  - 挂钩 `FileStream::Open`，按 `(priority DESC, mod_id ASC)` 统一仲裁所有 `override/` 与插件 VFS 解析器；支持语言前缀回退（`table_eng\` → `table\`、`script_eng\` → `script\`、`ui_eng\` → `ui\`）及跨语言回退路径冲突检测。
+- **依赖拓扑排序、串行插件分发器与 4 状态同步调度**
+  - 支持 Kahn 拓扑排序加载、全量循环依赖检测、宿主能力声明（`requires_vfs` / `requires_overlay`）与插件运行时状态上报（`OK / DEGRADED / FAILED`）。
+  - 所有 `OnToggle` 入口统一经由带代次（`generation`）的单一串行分发器按依赖顺序（先反向关闭、后正向开启）派发，调用第三方回调时不持有管理器锁或调度锁；后台重同步采用短锁保护的 4 状态机（`Idle` / `Scheduled` / `Running` / `RunningPending`）。
+- **多语言 `F8` DX11 MOD 管理器面板（简体中文 / English / 日本語）**
+  - 支持 `mod.ini` 多语言字段（`name_zh`/`name_en`/`name_ja`、`desc_zh`/`desc_en`/`desc_ja`、`provides_lang`），自动按语言包提示、游戏 VFS 语言目录与系统语言切换，并在面板标题栏提供 `语言：自动 / 简中 / Eng / 日本語` 一键切换按钮。
+  - 进程内绘制悬浮面板，支持拖动、真冻结帧暂停（`frozen_back` + 60Hz VSync）、`WndProc` + `GetRawInputBuffer` 输入隔离、`QueryPerformanceCounter` 时钟补偿以及原生 `"ToTitle"` 安全回标题。
+- **独立插件 SDK（`YsXModHostAPI` v6）**
+  - 插件编译仅需 `/I"sdk"`，提供 `scan_text`、`alloc_near_exec`、`register_present_callback`、`register_vfs_resolver`、`report_status`、`get_host_cap_flags` 与统一日志。
 
-- **零覆盖侧载宿主 (`winmm.dll`)**
-  - 完整转发 `WINMM.dll` 的 23 个导入符号（兼容 `ysx_pn.exe`、`EOSSDK-Win64-Shipping.dll` 与 `SDL2.dll`）。
-  - 严格唯一 AOB 扫描：特征码命中数不为 `1` 时自动跳过对应模块并写日志，避免版本变动导致崩溃。
-- **VFS 散文件覆盖与资源路由**
-  - 挂钩 `FileStream::Open`，按 `mods.cfg` 顺序优先从已启用 MOD 的 `override/` 目录读取本地散文件，并支持语言目录前缀回退（如 `table_eng\` → `table\`、`script_eng\` → `script\`、`ui_eng\` → `ui\`）。
-- **独立语言槽位与数据驱动文本 Hook 框架**
-  - 运行时扩展游戏语言枚举（新增独立 `enum=7` `"Chinese"`）并扩容 `Localizer`（`[7][914]` → `[8][916]`）。
-  - 支持外部字库/YAML 重定向与 `fdk::ui::Text::SetText` 实时词表替换（本仓库不含任何汉化资源文件；运行时若放入 `YsX PN Mod\mods\zh_cn\` 即可作为独立 MOD 启用或关闭）。
-  - **外部规则表 `ui_rules.tsv`**：支持 `EXACT`（O(1) 精确匹配，不限长度与纯 ASCII）、`TEMPLATE`（动态前后缀模板）、`REPLACE`（高优先级子串覆盖），增改 UI 提示词条**无需重新编译 `winmm.dll`**。
-- **`F8` DX11 MOD 管理器面板**
-  - 进程内绘制悬浮面板：支持按住标题栏拖动、描述自动换行与按行动态算高、显示已启用计数与重启提示、一键打开 `mods/` 目录。
-  - **真冻结帧暂停**：打开面板时抓取后备缓冲快照（`frozen_back`）并以 60Hz VSync 持续重绘覆盖层，彻底冻结游戏画面。
-  - **完整输入与时钟隔离**：通过 `WndProc` + `USER32.dll!GetRawInputBuffer` IAT Hook 拦截鼠标/滚轮/原始输入；通过 `KERNEL32.dll!QueryPerformanceCounter` IAT Hook 补偿暂停期间流逝时间（带自旋防死锁保护）。
-  - **安全返回标题**：面板内置「回标题界面」二次确认按钮，通过引擎原生 `"ToTitle"` 流程返回。
-- **插件化热插拔 API (`YsXModHostAPI`)**
-  - 向每个 `plugin.dll` 提供 `scan_text`、`alloc_near_exec`、`register_present_callback`、统一日志与 `YsXMod_OnToggle(int enabled)` 实时开关回调；所有 HUD 插件在宿主 `Hook_Present` 外层共享一次 `D3D11StateGuard` 状态保存/恢复。
-  - **`dana_karja`**：演示跨作模型替换 + `AttachChildModel` 双探测识别骨骼（区分卡嘉/达娜与亚特鲁）+ `SyncOneAttachment` 每帧仅修改**栈上矩阵副本**微调武器挂点，零堆写入、无场景重载指针失效问题。
-  - **`exp_hud`**：演示 `SetExpBarRatio` Hook 与原生经验条实时数值/升级/+EXP 叠加层显示（含纹理/顶点脏缓存与 `config.ini` 热重载）。
-  - **`god_mode`**：演示玩家无敌插件，三点非重叠 Hook（`CStatus::AddHp` 底层扣血拦截允许回血、`CBasicChara::RecvDamage` 普攻/技能飘字归零、DoT 毒/燃烧飘字归零），支持 `F8` 实时热开关。
-  - **`one_hit_999999`**：演示不改任何游戏数值表的纯运行时一刀 999999（含装甲耐久破甲 999999），支持 `F8` 内实时热开关。
-- **热路径低开销**
-  - `QueryPerformanceCounter` Hook 与挂点追踪全部采用无锁 `std::atomic`，每帧回调零堆分配，启动期以外几乎无额外系统调用开销。
-
----
 <img width="2560" height="1440" alt="20261219144137_1" src="https://github.com/user-attachments/assets/e6f80e00-4076-4086-a339-8156952ee52b" />
 <img width="2560" height="1440" alt="20261219144119_1" src="https://github.com/user-attachments/assets/128727ec-6c5e-49d8-bb3c-e41fcfd2edcc" />
 <img width="2560" height="1440" alt="20261219144206_1" src="https://github.com/user-attachments/assets/a4767b7d-0934-4d1c-bb8c-6a60c4325b64" />
 <img width="2560" height="1440" alt="20261219144232_1" src="https://github.com/user-attachments/assets/560e1479-8913-4f7c-a8cc-2d5f72107694" />
 <img width="2560" height="1440" alt="20261219144247_1" src="https://github.com/user-attachments/assets/b86b02b9-3090-4fcb-ac6d-ebf40810b4dd" />
 
-## 还能做什么（尚未实现）
+## 独立构建、部署与验证
 
-以下方向在当前架构基础上具备可行性，但尚未实际开发：
-
-- **完全独立的自定义角色与物理/动作**：脱离原人物动作绑定，为自定义模型接入独立动作状态机、衣物/发丝物理节点与专属挂点逻辑。
-- **新剧情、任务与独立大关/地图**：基于脚本（`.dat`）与场景加载链路编写独立支线、事件或导入新地图关卡。
-- **原版不存在的新系统玩法**：例如跟随宠物、召唤单位等全新实体与 AI 行为插件。
-- **双人游玩 / 联机原型**：将亚特鲁与卡嘉拆分为独立可操控角色，并补齐输入路由、镜头与状态同步层。
-- **更多 `1 MOD = 1 plugin.dll` 功能插件**：如自由视角/拍照模式、帧率与渲染微调、自定义音效/UI 插件等。
-- **工程化与发布流程优化**：补充 CMake / GitHub Actions 自动构建与 Release 打包。
-
----
-
-## 编译说明
-
-1. 安装 Visual Studio（MSVC x64 工具链）。
-2. 关闭游戏后运行（传入你的游戏根目录，脚本不含任何硬编码本地路径）：
+1. 安装 Visual Studio（MSVC x64 C++ 生成工具）。
+2. 在仓库根目录执行独立构建（默认输出至 `.\build\`，不依赖任何本地路径）：
    ```powershell
-   powershell -ExecutionPolicy Bypass -File ".\scripts\build_plugins_and_winmm.ps1" -GameDir "<游戏根目录>"
+   powershell -ExecutionPolicy Bypass -File ".\scripts\build.ps1"
    ```
-   如需指定自定义编译脚本位置，可额外传入 `-CompileBat "<路径>"`。编译产物会部署为 `<游戏根目录>\winmm.dll` 以及 `<游戏根目录>\YsX PN Mod\mods\<id>\plugin.dll`。
+3. 关闭游戏后部署到你的游戏目录（可选 `-CoreOnly` 仅安装代理与核心管理器）：
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File ".\scripts\install.ps1" -GameDir "<你的游戏根目录>"
+   ```
+4. 运行自动验证脚本（支持 `--mode core` 或 `--mode installed`）：
+   ```powershell
+   python .\scripts\verify.py --game-dir "<你的游戏根目录>" --build-dir ".\build" --mode installed
+   ```
 
-> 详细 Hook 地址、特征码、结构体偏移与已知避坑事项请参见 [`docs/AGENT_GUIDE.md`](docs/AGENT_GUIDE.md)。
-
----
+> **升级提示**：v1.6 是首个正式 Core ABI v1 基线版本（使用 `YsXCore_GetABIVersion` + `YsXCore_BootstrapV1`），首次部署请同时放置 `winmm.dll` 与 `YsX PN Mod\mods\mod_manager\plugin.dll`。
 
 ## 开源协议
 
-本项目源码采用 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 协议开源。
-
-- 基于本项目源码修改、衍生并分发的作品，同样须遵守 GPL-3.0 协议并公开源码。
-- 本协议**仅适用于本仓库的自研源码与文档**，不包含 *Ys X: Proud Nordics* 游戏本体、版权资产或任何第三方汉化包。
+本项目基于 GNU General Public License v3.0 开源，详见 [`LICENSE`](LICENSE)。

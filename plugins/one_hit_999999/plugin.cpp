@@ -1,4 +1,4 @@
-#include "chs_mod_plugin.h"
+#include "ysx_mod_plugin.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -265,9 +265,29 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
     }
     g_api = api;
     g_one_hit_flag = api->initial_enabled ? 1u : 0u;
+    auto report_st = [&](int st, const char* reason) {
+        if (api->api_version >= 5u &&
+            api->struct_size >= offsetof(YsXModHostAPI, report_status) + sizeof(api->report_status) &&
+            api->report_status) {
+            api->report_status(api->mod_id, st, reason);
+        }
+    };
     const bool ok_hp = InstallHpDamageHook(api);
+    if (!ok_hp) {
+        if (api->log_warn) {
+            api->log_warn("ONEHIT", "CORE_FAIL", "Core HP damage hook failed; refusing partial init.");
+        }
+        report_st(YSX_MOD_STATUS_FAILED, "核心Hook失败");
+        return 0;
+    }
     const bool ok_dur = InstallDurabilityDamageHook(api);
-    return (ok_hp || ok_dur) ? 1 : 0;
+    if (!ok_dur) {
+        if (api->log_warn) {
+            api->log_warn("ONEHIT", "PARTIAL_DUR", "Core HP 999999 active, but armor durability hook was skipped.");
+        }
+        report_st(YSX_MOD_STATUS_DEGRADED, "破盾Hook失效");
+    }
+    return 1;
 }
 
 extern "C" __declspec(dllexport) void YsXMod_OnToggle(int enabled) {

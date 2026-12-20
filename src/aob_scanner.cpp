@@ -6,12 +6,37 @@
 #include <windows.h>
 
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <sstream>
 
 namespace chs_mod {
+
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) {
+        n = MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0) return {};
+        std::wstring out(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(CP_ACP, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
+        return out;
+    }
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+std::string WideToUtf8(const std::wstring& ws) {
+    if (ws.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return {};
+    std::string out(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, ws.c_str(), static_cast<int>(ws.size()), out.data(), n, nullptr, nullptr);
+    return out;
+}
 
 namespace {
 
@@ -22,8 +47,8 @@ std::mutex g_exe_dir_mutex;
 void WriteLogLine(const char* level, const char* module, const char* code,
                   const std::string& msg) {
     const std::string exe_dir = GetExeDir();
-    const std::string log_dir = exe_dir + "YsX PN Mod\\logs";
-    const std::string log_path = exe_dir + kLogPath;
+    const std::filesystem::path log_dir(Utf8ToWide(exe_dir + "YsX PN Mod\\logs"));
+    const std::filesystem::path log_path(Utf8ToWide(exe_dir + kLogPath));
 
     std::lock_guard<std::mutex> lock(g_log_mutex);
     static bool s_log_initialized = false;
@@ -114,9 +139,9 @@ void LogWarn(const char* module, const char* code, const std::string& msg) {
 void LogError(const char* module, const char* code, const std::string& msg, bool popup) {
     WriteLogLine("ERROR", module, code, msg);
     if (popup) {
-        std::string text = "[" + std::string(module) + " / " + std::string(code) + "]\n" + msg +
-                           "\n\nLog: " + kLogPath;
-        MessageBoxA(nullptr, text.c_str(), "Ys X Proud Nordics CHS Mod", MB_OK | MB_ICONWARNING);
+        std::wstring text = Utf8ToWide("[" + std::string(module) + " / " + std::string(code) + "]\n" + msg +
+                                       "\n\nLog: " + kLogPath);
+        MessageBoxW(nullptr, text.c_str(), L"Ys X Proud Nordics MOD Manager", MB_OK | MB_ICONWARNING);
     }
 }
 
@@ -157,7 +182,7 @@ AobResult ScanTextSection(const char* pattern_name, const char* ida_pattern) {
             }
             ++hits;
             if (hits > 1) {
-                break; // 仅需确认不唯一，提前退出
+                break;
             }
         }
     }
@@ -183,18 +208,39 @@ std::string GetExeDir() {
     if (!g_cached_exe_dir.empty()) {
         return g_cached_exe_dir;
     }
-    char buf[MAX_PATH]{};
-    DWORD n = GetModuleFileNameA(nullptr, buf, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
+    wchar_t wbuf[1024]{};
+    DWORD n = GetModuleFileNameW(nullptr, wbuf, static_cast<DWORD>(std::size(wbuf)));
+    if (n > 0 && n < std::size(wbuf)) {
         for (int i = static_cast<int>(n) - 1; i >= 0; --i) {
-            if (buf[i] == '\\' || buf[i] == '/') {
-                buf[i + 1] = '\0';
+            if (wbuf[i] == L'\\' || wbuf[i] == L'/') {
+                wbuf[i + 1] = L'\0';
                 break;
             }
         }
-        g_cached_exe_dir = buf;
+        g_cached_exe_dir = WideToUtf8(wbuf);
     }
     return g_cached_exe_dir;
+}
+
+void* AllocNearModuleExec(uintptr_t anchor, size_t size) {
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t gran = si.dwAllocationGranularity;
+    const size_t aligned = (size + si.dwPageSize - 1) & ~(static_cast<size_t>(si.dwPageSize) - 1);
+    const uintptr_t min_addr = (anchor > 0x70000000ULL) ? (anchor - 0x70000000ULL) : gran;
+    const uintptr_t max_addr = anchor + 0x70000000ULL;
+
+    for (uintptr_t addr = (anchor & ~(gran - 1)); addr < max_addr; addr += gran) {
+        void* p = VirtualAlloc(reinterpret_cast<void*>(addr), aligned,
+                               MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (p) return p;
+    }
+    for (uintptr_t addr = (anchor & ~(gran - 1)); addr > min_addr; addr -= gran) {
+        void* p = VirtualAlloc(reinterpret_cast<void*>(addr), aligned,
+                               MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+        if (p) return p;
+    }
+    return nullptr;
 }
 
 bool PatchIatEntry(void* module_handle, const char* target_dll, const char* func_name,

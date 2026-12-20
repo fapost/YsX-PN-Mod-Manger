@@ -1,8 +1,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include "chs_mod_plugin.h"
-#include "overlay_quad.h"
+#include "ysx_mod_plugin.h"
+#include "ysx_overlay_quad.h"
 
 #include <windows.h>
 #include <d3d11.h>
@@ -63,7 +63,7 @@ bool g_hook_installed = false;
 
 std::atomic<bool> g_enabled{true};
 
-// Configurable layout (normalized to 1920x1080 reference, scaled by client height/1080)
+// Configurable layout (normalized to 1920x1080 reference, scaled by 16:9 safe frame)
 struct HudConfig {
     // Bottom-right EXP_Bar position on 1920x1080
     int bar_right_margin = 230;
@@ -73,7 +73,12 @@ struct HudConfig {
     int text_offset_x = 0;
     int text_offset_y = -14; // above EXP_Bar
     int font_size = 10;
-    int hud_timeout_ms = 140; // hide when player_hpbar stops updating
+    int aspect_safe_16_9 = 1; // 1 = anchor to centered 16:9 HUD safe frame (fixes 21:9 & 16:10 drift)
+    float ui_scale = 1.0f;    // optional multiplier on top of resolution scale (0.5 .. 2.0)
+    float pos_x_ratio = -1.0f; // optional 0..1 horizontal anchor override (-1 = use bar_right_margin)
+    float pos_y_ratio = -1.0f; // optional 0..1 vertical anchor override (-1 = use bar_bottom_margin)
+    int hud_timeout_ms = 140;        // hide when player_hpbar stops updating
+    int exp_baseline_stale_ms = 2000; // reset EXP gain baseline after HUD gap > this ms (separate from hide timeout)
     int require_widget_flag = 1;
     int show_gain_popup = 1;
     int show_bar_flash = 1;
@@ -107,6 +112,24 @@ struct ExpState {
 };
 ExpState g_state;
 
+std::wstring Utf8ToWide(const std::string& s) {
+    if (s.empty()) return {};
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring out(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
+    return out;
+}
+
+float ReadIniFloatW(const wchar_t* sec, const wchar_t* key, float def_val, const wchar_t* path) {
+    wchar_t buf[64]{};
+    DWORD n = GetPrivateProfileStringW(sec, key, L"", buf, static_cast<DWORD>(std::size(buf)), path);
+    if (n == 0) return def_val;
+    wchar_t* endp = nullptr;
+    float v = std::wcstof(buf, &endp);
+    return (endp != buf && std::isfinite(v)) ? v : def_val;
+}
+
 void LogInfo(const char* code, const char* msg) {
     if (g_api && g_api->log_info) g_api->log_info("EXP_HUD", code, msg);
 }
@@ -117,19 +140,28 @@ void LogWarn(const char* code, const char* msg) {
 
 void LoadConfig() {
     if (g_mod_dir.empty()) return;
-    std::string path = g_mod_dir + "config.ini";
-    g_cfg.bar_right_margin  = GetPrivateProfileIntA("Layout", "bar_right_margin",  g_cfg.bar_right_margin,  path.c_str());
-    g_cfg.bar_bottom_margin = GetPrivateProfileIntA("Layout", "bar_bottom_margin", g_cfg.bar_bottom_margin, path.c_str());
-    g_cfg.bar_width         = GetPrivateProfileIntA("Layout", "bar_width",         g_cfg.bar_width,         path.c_str());
-    g_cfg.bar_height        = GetPrivateProfileIntA("Layout", "bar_height",        g_cfg.bar_height,        path.c_str());
-    g_cfg.text_offset_x     = GetPrivateProfileIntA("Layout", "text_offset_x",     g_cfg.text_offset_x,     path.c_str());
-    g_cfg.text_offset_y     = GetPrivateProfileIntA("Layout", "text_offset_y",     g_cfg.text_offset_y,     path.c_str());
-    g_cfg.font_size         = GetPrivateProfileIntA("Layout", "font_size",         g_cfg.font_size,         path.c_str());
-    g_cfg.hud_timeout_ms      = GetPrivateProfileIntA("Sync",   "hud_timeout_ms",      g_cfg.hud_timeout_ms,      path.c_str());
-    g_cfg.require_widget_flag = GetPrivateProfileIntA("Sync",   "require_widget_flag", g_cfg.require_widget_flag, path.c_str());
-    g_cfg.show_gain_popup     = GetPrivateProfileIntA("Anim",   "show_gain_popup",     g_cfg.show_gain_popup,     path.c_str());
-    g_cfg.show_bar_flash    = GetPrivateProfileIntA("Anim",   "show_bar_flash",    g_cfg.show_bar_flash,    path.c_str());
-    g_cfg.show_level_up     = GetPrivateProfileIntA("Anim",   "show_level_up",     g_cfg.show_level_up,     path.c_str());
+    std::wstring wpath = Utf8ToWide(g_mod_dir + "config.ini");
+    if (wpath.empty()) return;
+    const wchar_t* wp = wpath.c_str();
+    g_cfg.bar_right_margin    = GetPrivateProfileIntW(L"Layout", L"bar_right_margin",    g_cfg.bar_right_margin,    wp);
+    g_cfg.bar_bottom_margin   = GetPrivateProfileIntW(L"Layout", L"bar_bottom_margin",   g_cfg.bar_bottom_margin,   wp);
+    g_cfg.bar_width           = GetPrivateProfileIntW(L"Layout", L"bar_width",           g_cfg.bar_width,           wp);
+    g_cfg.bar_height          = GetPrivateProfileIntW(L"Layout", L"bar_height",          g_cfg.bar_height,          wp);
+    g_cfg.text_offset_x       = GetPrivateProfileIntW(L"Layout", L"text_offset_x",       g_cfg.text_offset_x,       wp);
+    g_cfg.text_offset_y       = GetPrivateProfileIntW(L"Layout", L"text_offset_y",       g_cfg.text_offset_y,       wp);
+    g_cfg.font_size           = GetPrivateProfileIntW(L"Layout", L"font_size",           g_cfg.font_size,           wp);
+    g_cfg.aspect_safe_16_9    = GetPrivateProfileIntW(L"Layout", L"aspect_safe_16_9",    g_cfg.aspect_safe_16_9,    wp);
+    g_cfg.ui_scale            = ReadIniFloatW(L"Layout", L"ui_scale",    g_cfg.ui_scale,    wp);
+    g_cfg.pos_x_ratio         = ReadIniFloatW(L"Layout", L"pos_x_ratio", g_cfg.pos_x_ratio, wp);
+    g_cfg.pos_y_ratio         = ReadIniFloatW(L"Layout", L"pos_y_ratio", g_cfg.pos_y_ratio, wp);
+    g_cfg.hud_timeout_ms        = GetPrivateProfileIntW(L"Sync",   L"hud_timeout_ms",        g_cfg.hud_timeout_ms,        wp);
+    g_cfg.exp_baseline_stale_ms = GetPrivateProfileIntW(L"Sync",   L"exp_baseline_stale_ms", g_cfg.exp_baseline_stale_ms, wp);
+    if (g_cfg.exp_baseline_stale_ms < 100) g_cfg.exp_baseline_stale_ms = 100;
+    if (g_cfg.exp_baseline_stale_ms > 60000) g_cfg.exp_baseline_stale_ms = 60000;
+    g_cfg.require_widget_flag   = GetPrivateProfileIntW(L"Sync",   L"require_widget_flag",   g_cfg.require_widget_flag,   wp);
+    g_cfg.show_gain_popup     = GetPrivateProfileIntW(L"Anim",   L"show_gain_popup",     g_cfg.show_gain_popup,     wp);
+    g_cfg.show_bar_flash      = GetPrivateProfileIntW(L"Anim",   L"show_bar_flash",      g_cfg.show_bar_flash,      wp);
+    g_cfg.show_level_up       = GetPrivateProfileIntW(L"Anim",   L"show_level_up",       g_cfg.show_level_up,       wp);
 }
 
 // Pure-C SEH wrapper (safe under /EHsc)
@@ -197,7 +229,12 @@ void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret
 
     if (!g_enabled.load(std::memory_order_relaxed)) {
         AcquireSRWLockExclusive(&g_state_lock);
-        g_state.last_hud_tick_ms = now;
+        g_state.valid = false;
+        g_state.widget_visible = false;
+        g_state.gain_amount = 0;
+        g_state.gain_start_ms = 0;
+        g_state.flash_start_ms = 0;
+        g_state.levelup_start_ms = 0;
         ReleaseSRWLockExclusive(&g_state_lock);
         return;
     }
@@ -213,6 +250,9 @@ void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret
     bool ok = SafeReadExpInfo(status_rsi, g_get_level_entry, &char_id, &lv, &total_exp, &prev_thr, &next_thr);
 
     AcquireSRWLockExclusive(&g_state_lock);
+    const ULONGLONG prev_tick = g_state.last_hud_tick_ms;
+    const bool was_stale = (prev_tick == 0) ||
+                           (now - prev_tick > static_cast<ULONGLONG>(g_cfg.exp_baseline_stale_ms));
     g_state.last_hud_tick_ms = now;
 
     const bool prev_vis = g_state.widget_visible;
@@ -234,8 +274,17 @@ void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret
         const int64_t cur_in_lv  = std::max<int64_t>(0, total_exp - static_cast<int64_t>(prev_thr));
         const int64_t need_in_lv = std::max<int64_t>(0, static_cast<int64_t>(next_thr) - static_cast<int64_t>(prev_thr));
 
+        const bool char_changed = g_state.valid && (g_state.char_id != char_id);
+        if (char_changed || was_stale || !prev_vis) {
+            // Clear stale animations on character swap, save load, or HUD re-entry.
+            g_state.gain_amount = 0;
+            g_state.gain_start_ms = 0;
+            g_state.flash_start_ms = 0;
+            g_state.levelup_start_ms = 0;
+        }
+
         // Only trigger EXP gain / LEVEL UP animations while already stably visible in-game (no fake popup on save load)
-        if (g_state.valid && prev_vis && now_vis && g_state.char_id == char_id) {
+        if (g_state.valid && !was_stale && prev_vis && now_vis && g_state.char_id == char_id) {
             if (total_exp > g_state.total_exp) {
                 const int64_t delta = total_exp - g_state.total_exp;
                 if (now - g_state.gain_start_ms < 1600 && g_state.gain_amount > 0) {
@@ -640,9 +689,9 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
     if (now - s_last_stat_ms >= 500) {
         s_last_stat_ms = now;
         if (!g_mod_dir.empty()) {
-            const std::string ini_path = g_mod_dir + "config.ini";
+            const std::wstring w_ini = Utf8ToWide(g_mod_dir + "config.ini");
             WIN32_FILE_ATTRIBUTE_DATA fad{};
-            if (GetFileAttributesExA(ini_path.c_str(), GetFileExInfoStandard, &fad)) {
+            if (!w_ini.empty() && GetFileAttributesExW(w_ini.c_str(), GetFileExInfoStandard, &fad)) {
                 if (!s_ini_ft_valid ||
                     fad.ftLastWriteTime.dwLowDateTime != s_last_ini_ft.dwLowDateTime ||
                     fad.ftLastWriteTime.dwHighDateTime != s_last_ini_ft.dwHighDateTime) {
@@ -668,8 +717,9 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
     auto* dev = static_cast<ID3D11Device*>(device_ptr);
     auto* ctx = static_cast<ID3D11DeviceContext*>(context_ptr);
 
-    // Uniform scale anchored to 1920x1080 backbuffer pixels (immune to Windows DPI double-scaling)
-    const float scale = std::max(0.5f, std::min(static_cast<float>(cw) / 1920.0f, static_cast<float>(ch) / 1080.0f));
+    // Uniform scale anchored to 1920x1080 backbuffer pixels * optional ui_scale
+    const float user_scale = std::max(0.5f, std::min(2.0f, g_cfg.ui_scale));
+    const float scale = std::max(0.5f, std::min(static_cast<float>(cw) / 1920.0f, static_cast<float>(ch) / 1080.0f)) * user_scale;
     const int tex_w = std::max(240, static_cast<int>(std::lround(420.0f * scale)));
     const int tex_h = std::max(80,  static_cast<int>(std::lround(112.0f * scale)));
 
@@ -704,6 +754,10 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
         int tex_h = 0;
         int right_margin = 0;
         int bottom_margin = 0;
+        int aspect_safe = 1;
+        float ui_scale = 1.0f;
+        float pos_x_ratio = -1.0f;
+        float pos_y_ratio = -1.0f;
     };
     static TexCacheKey s_tex_key{};
     static VbCacheKey  s_vb_key{};
@@ -803,12 +857,40 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
         s_vb_key.cw != cw || s_vb_key.ch != ch ||
         s_vb_key.tex_w != tex_w || s_vb_key.tex_h != tex_h ||
         s_vb_key.right_margin != g_cfg.bar_right_margin ||
-        s_vb_key.bottom_margin != g_cfg.bar_bottom_margin;
+        s_vb_key.bottom_margin != g_cfg.bar_bottom_margin ||
+        s_vb_key.aspect_safe != g_cfg.aspect_safe_16_9 ||
+        s_vb_key.ui_scale != g_cfg.ui_scale ||
+        s_vb_key.pos_x_ratio != g_cfg.pos_x_ratio ||
+        s_vb_key.pos_y_ratio != g_cfg.pos_y_ratio;
 
     if (vb_dirty) {
-        // Destination quad aligned to bottom-right EXP_Bar
-        const int dst_right  = cw - static_cast<int>(std::lround(g_cfg.bar_right_margin * scale)) + static_cast<int>(std::lround(12.0f * scale));
-        const int dst_bottom = ch - static_cast<int>(std::lround(g_cfg.bar_bottom_margin * scale)) + static_cast<int>(std::lround(10.0f * scale));
+        // Compute 16:9 safe HUD frame (centers horizontally on 21:9 ultrawide, vertically on 16:10)
+        int safe_w = cw;
+        int safe_h = ch;
+        if (g_cfg.aspect_safe_16_9 != 0) {
+            const int w_from_h = static_cast<int>(std::lround(static_cast<double>(ch) * 16.0 / 9.0));
+            const int h_from_w = static_cast<int>(std::lround(static_cast<double>(cw) * 9.0 / 16.0));
+            if (w_from_h < cw) safe_w = w_from_h;
+            if (h_from_w < ch) safe_h = h_from_w;
+        }
+        const int safe_left   = (cw - safe_w) / 2;
+        const int safe_top    = (ch - safe_h) / 2;
+        const int safe_right  = safe_left + safe_w;
+        const int safe_bottom = safe_top + safe_h;
+
+        int dst_right = 0;
+        int dst_bottom = 0;
+        if (g_cfg.pos_x_ratio >= 0.0f && g_cfg.pos_x_ratio <= 1.0f) {
+            dst_right = safe_left + static_cast<int>(std::lround(safe_w * g_cfg.pos_x_ratio)) + static_cast<int>(std::lround(12.0f * scale));
+        } else {
+            dst_right = safe_right - static_cast<int>(std::lround(g_cfg.bar_right_margin * scale)) + static_cast<int>(std::lround(12.0f * scale));
+        }
+        if (g_cfg.pos_y_ratio >= 0.0f && g_cfg.pos_y_ratio <= 1.0f) {
+            dst_bottom = safe_top + static_cast<int>(std::lround(safe_h * g_cfg.pos_y_ratio)) + static_cast<int>(std::lround(10.0f * scale));
+        } else {
+            dst_bottom = safe_bottom - static_cast<int>(std::lround(g_cfg.bar_bottom_margin * scale)) + static_cast<int>(std::lround(10.0f * scale));
+        }
+
         g_rr.quad.UpdateRectPixels(ctx,
                                    static_cast<float>(dst_right - tex_w),
                                    static_cast<float>(dst_bottom - tex_h),
@@ -823,6 +905,10 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
         s_vb_key.tex_h = tex_h;
         s_vb_key.right_margin = g_cfg.bar_right_margin;
         s_vb_key.bottom_margin = g_cfg.bar_bottom_margin;
+        s_vb_key.aspect_safe = g_cfg.aspect_safe_16_9;
+        s_vb_key.ui_scale = g_cfg.ui_scale;
+        s_vb_key.pos_x_ratio = g_cfg.pos_x_ratio;
+        s_vb_key.pos_y_ratio = g_cfg.pos_y_ratio;
     }
 
     // D3D11 pipeline state is saved/restored once per frame by host Hook_Present.
@@ -854,6 +940,11 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
 
     LoadConfig();
     if (!InstallHook()) {
+        if (api->api_version >= 5u &&
+            api->struct_size >= offsetof(YsXModHostAPI, report_status) + sizeof(api->report_status) &&
+            api->report_status) {
+            api->report_status(api->mod_id, YSX_MOD_STATUS_FAILED, "Hook失败");
+        }
         return 0;
     }
     api->register_present_callback(api->mod_id, &OnPresent);
@@ -863,7 +954,20 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
 
 extern "C" __declspec(dllexport) void YsXMod_OnToggle(int enabled) {
     g_enabled.store(enabled != 0, std::memory_order_release);
-    if (enabled) LoadConfig();
+    if (enabled) {
+        LoadConfig();
+    } else {
+        AcquireSRWLockExclusive(&g_state_lock);
+        g_state.valid = false;
+        g_state.last_hud_tick_ms = 0;
+        g_state.widget_visible = false;
+        g_state.root_alpha = 0.0f;
+        g_state.gain_amount = 0;
+        g_state.gain_start_ms = 0;
+        g_state.flash_start_ms = 0;
+        g_state.levelup_start_ms = 0;
+        ReleaseSRWLockExclusive(&g_state_lock);
+    }
     LogInfo("TOGGLE", enabled ? "EXP HUD enabled." : "EXP HUD disabled.");
 }
 

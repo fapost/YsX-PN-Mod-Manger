@@ -1,4 +1,4 @@
-#include "chs_mod_plugin.h"
+#include "ysx_mod_plugin.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -229,10 +229,30 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
     }
     g_api = api;
     g_god_mode_flag = api->initial_enabled ? 1u : 0u;
+    auto report_st = [&](int st, const char* reason) {
+        if (api->api_version >= 5u &&
+            api->struct_size >= offsetof(YsXModHostAPI, report_status) + sizeof(api->report_status) &&
+            api->report_status) {
+            api->report_status(api->mod_id, st, reason);
+        }
+    };
     const bool ok1 = InstallAddHpHook(api);
+    if (!ok1) {
+        if (api->log_warn) {
+            api->log_warn("GODMODE", "CORE_FAIL", "Core AddHp hook failed; refusing partial init to avoid zero-popup HP loss.");
+        }
+        report_st(YSX_MOD_STATUS_FAILED, "核心Hook失败");
+        return 0;
+    }
     const bool ok2 = InstallRecvDmgHook(api);
     const bool ok3 = InstallDoTHook(api);
-    return (ok1 || ok2 || ok3) ? 1 : 0;
+    if (!ok2 || !ok3) {
+        if (api->log_warn) {
+            api->log_warn("GODMODE", "PARTIAL_POPUP", "Core AddHp god mode active, but some damage-popup hooks were skipped.");
+        }
+        report_st(YSX_MOD_STATUS_DEGRADED, "生命保护正常，部分伤害显示失效");
+    }
+    return 1;
 }
 
 extern "C" __declspec(dllexport) void YsXMod_OnToggle(int enabled) {
