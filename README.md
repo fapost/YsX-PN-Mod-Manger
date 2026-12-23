@@ -1,3 +1,4 @@
+12/24会大更项目架构
 项目效果：含游戏汉化，dana替换序章卡嘉替mod，一刀秒杀，非流程内热切换人物mod演示，本项目不提供汉化文件，请去百度伊苏吧寻找相关资源。 
 https://www.bilibili.com/video/BV18MUizWEGW
 # YsX PN Mod Manager
