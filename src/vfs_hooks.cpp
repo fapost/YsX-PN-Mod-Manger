@@ -6,6 +6,8 @@
 #include <windows.h>
 
 #include <atomic>
+#include <vector>
+#include <sstream>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +22,7 @@ bool IsReadable(const void* ptr, size_t len) {
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
     if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
     const DWORD p = mbi.Protect & 0xFF;
     const bool ok = (p == PAGE_READONLY || p == PAGE_READWRITE ||
                      p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE ||
@@ -79,53 +82,162 @@ using VecResizeFn = void (*)(void* vec, uint64_t new_size);
 
 VfsOpenFn g_orig_vfs_open = nullptr;
 VecResizeFn g_vec_resize_fn = nullptr;
+std::atomic<int> g_vfs_trace_state{-1}; // -1=uninit, 0=off, 1=on
+
+bool ShouldTraceVfsPath(const char* p) {
+    if (!p || !p[0]) return false;
+    int st = g_vfs_trace_state.load(std::memory_order_relaxed);
+    if (st < 0) {
+        const std::wstring w_flag = Utf8ToWide(GetExeDir() + "YsX PN Mod\\enable_vfs_trace");
+        const DWORD attr = GetFileAttributesW(w_flag.c_str());
+        st = (attr != INVALID_FILE_ATTRIBUTES) ? 1 : 0;
+        g_vfs_trace_state.store(st, std::memory_order_relaxed);
+    }
+    if (st == 0) return false;
+    // Filter to scene/script/map/arena/table assets so the trace stays concise and readable.
+    return (std::strstr(p, "scene") != nullptr ||
+            std::strstr(p, "script") != nullptr ||
+            std::strstr(p, "scena") != nullptr ||
+            std::strstr(p, "mp_") != nullptr ||
+            std::strstr(p, "arena") != nullptr);
+}
+
+void WriteVfsTrace(const char* line) {
+    if (!line || !line[0]) return;
+    const std::wstring w_log = Utf8ToWide(GetExeDir() + "YsX PN Mod\\logs\\vfs_trace.log");
+    HANDLE h = CreateFileW(w_log.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                           nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(h, line, static_cast<DWORD>(std::strlen(line)), &written, nullptr);
+        CloseHandle(h);
+    }
+}
+
+std::string TraceKey(std::string s) {
+    for (auto& c : s) {
+        if (c == '/') c = '\\';
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+    }
+    return s;
+}
+bool TraceResource(const char* path) {
+    static const auto filters = [] {
+        std::vector<std::string> list;
+        auto ini = Utf8ToWide(GetExeDir()+"YsX PN Mod\\config\\resource_trace.ini");
+        if (GetPrivateProfileIntW(L"trace",L"enabled",0,ini.c_str())==1) {
+            wchar_t buf[2048]{};
+            GetPrivateProfileStringW(L"trace",L"match",L"",buf,2048,ini.c_str());
+            std::istringstream in(WideToUtf8(buf));
+            std::string token;
+            while (std::getline(in,token,',')) if (!token.empty()) list.push_back(TraceKey(token));
+        }
+        return list;
+    }();
+    if (filters.empty()) return false;
+    auto key=TraceKey(path);
+    for (const auto& f : filters) if (key.find(f)!=std::string::npos) return true;
+    return false;
+}
 
 int HookedVfsOpen(void* stream, const char* path, int mode) {
     char local_path[260]{};
-    if (SafeCopyCString(path, local_path, sizeof(local_path))) {
+    const bool has_path = SafeCopyCString(path, local_path, sizeof(local_path));
+    const bool do_trace = has_path && ShouldTraceVfsPath(local_path);
+    const bool detail = has_path && TraceResource(local_path);
+    static std::atomic<unsigned long long> seq{0};
+    const auto id = detail ? ++seq : 0;
+    const char* reason = "NO_ROUTE";
+    DWORD error = 0;
+    uint64_t bytes = 0;
+    auto event = [&](const char* stage, const char* source, const char* target, int result) {
+        char line[1400]{};
+        std::snprintf(line,sizeof(line),"[%s] tick=%llu id=%llu lang=%d mode=%d path=\"%s\" source=\"%s\" target=\"%s\" bytes=%llu error=%lu ret=%d\r\n",
+            stage,GetTickCount64(),id,GetActiveGameLanguage(),mode,local_path,source,target,bytes,error,result);
+        WriteVfsTrace(line);
+    };
+    if (detail) event("REQUEST","","",0);
+    if (has_path) {
         char rel_buf[512]{};
-        if (ResolveUnifiedVfsPath(local_path, mode, rel_buf, sizeof(rel_buf))) {
+        std::string provider;
+        if (ResolveUnifiedVfsPath(local_path, mode, rel_buf, sizeof(rel_buf), detail ? &provider : nullptr)) {
+            if (detail) event("RESOLVE",provider.c_str(),rel_buf,0);
+            reason = "RESIZE_OR_PATH";
             const std::string abs_redir = GetExeDir() + rel_buf;
             const std::wstring w_abs = Utf8ToWide(abs_redir);
 
             VecResizeFn vec_resize = g_vec_resize_fn;
             if (vec_resize && !w_abs.empty()) {
+                reason = "OPEN";
                 HANDLE h = CreateFileW(w_abs.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (h != INVALID_HANDLE_VALUE) {
+                    reason = "SIZE";
                     LARGE_INTEGER li{};
-                    if (GetFileSizeEx(h, &li) && li.QuadPart > 0) {
-                        const uint64_t fsz = static_cast<uint64_t>(li.QuadPart);
-                        auto* sb = static_cast<uint8_t*>(stream);
-                        vec_resize(sb + 0x18, fsz);
-                        uint8_t* dst = *reinterpret_cast<uint8_t**>(sb + 0x18);
-                        if (dst) {
-                            uint64_t total_read = 0;
-                            bool read_ok = true;
-                            while (total_read < fsz) {
-                                const uint64_t rem = fsz - total_read;
-                                const DWORD chunk = (rem > 0x40000000ULL) ? 0x40000000U : static_cast<DWORD>(rem);
-                                DWORD got = 0;
-                                if (!ReadFile(h, dst + total_read, chunk, &got, nullptr) || got == 0) {
-                                    read_ok = false;
-                                    break;
+                    if (GetFileSizeEx(h, &li)) {
+                        if (li.QuadPart == 0) {
+                            // 0-byte override file acts as a VFS whiteout/mask (e.g. masking scene/*.bin so engine loads *.json)
+                            CloseHandle(h);
+                            const int wret = g_orig_vfs_open(stream, "__vfs_whiteout_nonexistent__", mode);
+                            if (do_trace) {
+                                char tbuf[768]{};
+                                std::snprintf(tbuf, sizeof(tbuf), "[WHITEOUT] mode=%d path=\"%s\" -> \"%s\" orig_ret=%d\r\n",
+                                              mode, local_path, rel_buf, wret);
+                                WriteVfsTrace(tbuf);
+                            }
+                            if (detail) event("MASK",provider.c_str(),rel_buf,wret);
+                            return wret;
+                        }
+                        if (li.QuadPart > 0) {
+                            const uint64_t fsz = static_cast<uint64_t>(li.QuadPart);
+                            auto* sb = static_cast<uint8_t*>(stream);
+                            vec_resize(sb + 0x18, fsz);
+                            uint8_t* dst = *reinterpret_cast<uint8_t**>(sb + 0x18);
+                            reason = "ALLOC";
+                            if (dst) {
+                                uint64_t total_read = 0;
+                                bool read_ok = true;
+                                while (total_read < fsz) {
+                                    const uint64_t rem = fsz - total_read;
+                                    const DWORD chunk = (rem > 0x40000000ULL) ? 0x40000000U : static_cast<DWORD>(rem);
+                                    DWORD got = 0;
+                                    BOOL ok = ReadFile(h, dst + total_read, chunk, &got, nullptr);
+                                    if (!ok || got == 0) {
+                                        reason = ok ? "SHORT_READ" : "READ";
+                                        error = ok ? ERROR_HANDLE_EOF : GetLastError();
+                                        bytes = total_read;
+                                        read_ok = false;
+                                        break;
+                                    }
+                                    total_read += got;
                                 }
-                                total_read += got;
+                                CloseHandle(h);
+                                if (read_ok && total_read == fsz) {
+                                    uint8_t* wrapper = *reinterpret_cast<uint8_t**>(sb + 0x08);
+                                    SafeWriteWrapperMeta(wrapper, fsz, mode);
+                                    if (do_trace) {
+                                        char tbuf[768]{};
+                                        std::snprintf(tbuf, sizeof(tbuf), "[SERVED]   mode=%d path=\"%s\" -> \"%s\" (%llu B)\r\n",
+                                                      mode, local_path, rel_buf, static_cast<unsigned long long>(fsz));
+                                        WriteVfsTrace(tbuf);
+                                    }
+                                    if (detail) {
+                                        bytes = total_read;
+                                        event("READ_OK",provider.c_str(),rel_buf,0);
+                                    }
+                                    return 0;
+                                }
+                            } else {
+                                CloseHandle(h);
                             }
-                            CloseHandle(h);
-                            if (read_ok && total_read == fsz) {
-                                uint8_t* wrapper = *reinterpret_cast<uint8_t**>(sb + 0x08);
-                                SafeWriteWrapperMeta(wrapper, fsz, mode);
-                                return 0;
-                            }
-                        } else {
-                            CloseHandle(h);
                         }
                     } else {
+                        error = GetLastError();
                         CloseHandle(h);
                     }
-                }
+                } else error = GetLastError();
             }
+            if (detail) event("READ_FAIL",reason,rel_buf,-1);
 
             char msg[512]{};
             std::snprintf(msg, sizeof(msg), "\"%s\" -> \"%s\" (local read failed, fallback)",
@@ -133,7 +245,14 @@ int HookedVfsOpen(void* stream, const char* path, int mode) {
             LogWarn("VFS", "REDIR_FALLBACK", msg);
         }
     }
-    return g_orig_vfs_open(stream, path, mode);
+    const int oret = g_orig_vfs_open(stream, path, mode);
+    if (detail) event("ORIGINAL",reason,"",oret);
+    if (do_trace) {
+        char tbuf[512]{};
+        std::snprintf(tbuf, sizeof(tbuf), "[ORIG]     mode=%d path=\"%s\" ret=%d\r\n", mode, local_path, oret);
+        WriteVfsTrace(tbuf);
+    }
+    return oret;
 }
 
 std::atomic<bool> g_vfs_hook_available{false};

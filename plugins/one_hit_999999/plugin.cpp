@@ -1,4 +1,6 @@
 #include "ysx_mod_plugin.h"
+#include "ysx_patch_transaction.h"
+#include "ysx_system_service.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -15,13 +17,39 @@
 namespace {
 
 alignas(4) volatile uint32_t g_one_hit_flag = 0;
+std::atomic<uint32_t> g_user_enabled{0};
 std::atomic<bool> g_hp_hook_installed{false};
 std::atomic<bool> g_dur_hook_installed{false};
 const YsXModHostAPI* g_api = nullptr;
+const YsXSystemV1* g_sys = nullptr;
+uint32_t g_sys_handle = 0;
+
+void RefreshEffectiveFlag() {
+    const bool user_on = g_user_enabled.load(std::memory_order_acquire) != 0;
+    if (!user_on) {
+        g_one_hit_flag = 0u;
+        return;
+    }
+    if (g_sys && g_sys_handle &&
+        g_sys->size >= offsetof(YsXSystemV1, check_ability) + sizeof(g_sys->check_ability) &&
+        g_sys->check_ability) {
+        g_one_hit_flag = g_sys->check_ability(g_sys_handle) ? 1u : 0u;
+    } else {
+        g_one_hit_flag = 1u;
+    }
+}
+
+void OnPresent(void*, void*, void*, int, int) {
+    RefreshEffectiveFlag();
+}
 
 bool PatchJump(uintptr_t hook_addr, const uint8_t* expected, size_t len, uint8_t* stub,
                const std::vector<uint8_t>& code) {
     if (len < 5) return false;
+    if (g_api && g_api->claim_code_patch &&
+        !g_api->claim_code_patch(g_api->mod_id, hook_addr, len, "one_hit_999999.PatchJump")) {
+        return false;
+    }
     if (std::memcmp(reinterpret_cast<const void*>(hook_addr), expected, len) != 0) return false;
 
     const int64_t rel = static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub)) -
@@ -29,7 +57,7 @@ bool PatchJump(uintptr_t hook_addr, const uint8_t* expected, size_t len, uint8_t
     if (rel < INT32_MIN || rel > INT32_MAX) return false;
 
     std::memcpy(stub, code.data(), code.size());
-    FlushInstructionCache(GetCurrentProcess(), stub, code.size());
+    ysx_patch::TightenExecPage(stub, 4096);
 
     DWORD old_prot = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(hook_addr), len, PAGE_EXECUTE_READWRITE, &old_prot)) {
@@ -264,7 +292,21 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
         return 0;
     }
     g_api = api;
-    g_one_hit_flag = api->initial_enabled ? 1u : 0u;
+    g_user_enabled.store(api->initial_enabled ? 1u : 0u, std::memory_order_release);
+    if (api->api_version >= 9u && api->get_service) {
+        auto* svc = static_cast<const YsXSystemV1*>(api->get_service("ysx.system", 1, nullptr));
+        if (svc && svc->size >= offsetof(YsXSystemV1, check_ability) + sizeof(svc->check_ability) &&
+            svc->define_ability && svc->set_enabled && svc->check_ability) {
+            g_sys = svc;
+            g_sys_handle = g_sys->define_ability(api->mod_id, "system.one_hit_999999", "assist.combat", nullptr,
+                                                 api->initial_enabled ? 1 : 0);
+            if (g_sys_handle && api->register_present_callback) {
+                api->register_present_callback(api->mod_id, &OnPresent);
+                if (api->log_info) api->log_info("ONEHIT", "SYS_GATED", "Registered one_hit_999999 with ysx.system (assist.combat).");
+            }
+        }
+    }
+    RefreshEffectiveFlag();
     auto report_st = [&](int st, const char* reason) {
         if (api->api_version >= 5u &&
             api->struct_size >= offsetof(YsXModHostAPI, report_status) + sizeof(api->report_status) &&
@@ -291,12 +333,22 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
 }
 
 extern "C" __declspec(dllexport) void YsXMod_OnToggle(int enabled) {
-    g_one_hit_flag = enabled ? 1u : 0u;
+    g_user_enabled.store(enabled ? 1u : 0u, std::memory_order_release);
+    if (g_sys && g_sys_handle && g_sys->set_enabled) {
+        g_sys->set_enabled(g_sys_handle, enabled ? 1 : 0);
+    }
+    RefreshEffectiveFlag();
     if (g_api && g_api->log_info) {
         g_api->log_info("ONEHIT", "TOGGLE", enabled ? "enabled=1 (live)" : "enabled=0 (live)");
     }
 }
 
 extern "C" __declspec(dllexport) void YsXMod_Shutdown(void) {
+    if (g_api && g_api->register_present_callback) {
+        g_api->register_present_callback(g_api->mod_id, nullptr);
+    }
+    g_user_enabled.store(0u, std::memory_order_release);
     g_one_hit_flag = 0u;
+    g_sys = nullptr;
+    g_sys_handle = 0;
 }

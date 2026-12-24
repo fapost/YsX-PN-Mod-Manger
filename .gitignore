@@ -1,4 +1,4 @@
-﻿# Build outputs
+# Build outputs
 build/
 *.dll
 *.lib
@@ -25,3 +25,13 @@ YsX PN Mod/
 .vs/
 .vscode/
 Thumbs.db
+
+# Local artifacts and external language packages
+__pycache__/
+*.py[cod]
+*.bak*
+*.log
+*.modsave
+release/
+plugins/zh_cn/
+chs_mod/

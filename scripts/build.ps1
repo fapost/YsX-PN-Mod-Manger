@@ -61,8 +61,8 @@ $batLines = @(
     "echo [1/2] Building winmm.dll (Thin Proxy / Bootstrapper, Core ABI v1)...",
     "cl.exe /nologo /std:c++17 /O2 /EHsc /MT /W3 /LD /utf-8 `"$srcDir\winmm_proxy.cpp`" /I`"$sdkDir`" /Fe:`"$buildDir\winmm.dll`" /Fo:`"$buildDir\\`" /link /DEF:`"$srcDir\winmm.def`"",
     "if errorlevel 1 exit /b %errorlevel%",
-    "echo [2/2] Building mod_manager\plugin.dll (Core MOD Manager Host v1.6)...",
-    "cl.exe /nologo /std:c++17 /O2 /EHsc /MT /W3 /LD /utf-8 `"$srcDir\aob_scanner.cpp`" `"$srcDir\vfs_hooks.cpp`" `"$srcDir\mod_manager.cpp`" /I`"$srcDir`" /I`"$sdkDir`" /Fe:`"$buildDir\plugins\mod_manager\plugin.dll`" /Fo:`"$buildDir\plugins\mod_manager\\`" /link user32.lib gdi32.lib shell32.lib d3d11.lib dxgi.lib d3dcompiler.lib",
+    "echo [2/2] Building mod_manager\plugin.dll (Core MOD Manager Host v1.8)...",
+    "cl.exe /nologo /std:c++17 /O2 /EHsc /MT /W3 /LD /utf-8 `"$srcDir\aob_scanner.cpp`" `"$srcDir\vfs_hooks.cpp`" `"$srcDir\lang_registry.cpp`" `"$srcDir\mod_manager.cpp`" /I`"$srcDir`" /I`"$sdkDir`" /Fe:`"$buildDir\plugins\mod_manager\plugin.dll`" /Fo:`"$buildDir\plugins\mod_manager\\`" /link user32.lib gdi32.lib shell32.lib d3d11.lib dxgi.lib d3dcompiler.lib",
     "if errorlevel 1 exit /b %errorlevel%"
 )
 
@@ -71,8 +71,10 @@ foreach ($pidName in $childPlugins) {
     $outDll = Join-Path $buildDir "plugins\$pidName\plugin.dll"
     $outObj = Join-Path $buildDir "plugins\$pidName\plugin.obj"
     $extraLink = ""
-    if ($pidName -ieq "exp_hud") {
+    if ($pidName -ieq "core_ui") {
         $extraLink = " /link user32.lib gdi32.lib d3d11.lib dxgi.lib d3dcompiler.lib"
+    } elseif ($pidName -ieq "exp_hud" -or $pidName -ieq "photo_mode") {
+        $extraLink = " /link user32.lib"
     }
     $batLines += "echo [PLUGIN] Building $pidName\plugin.dll..."
     $batLines += "cl.exe /nologo /std:c++17 /O2 /EHsc /MT /W3 /LD /utf-8 `"$cpp`" /I`"$sdkDir`" /Fe:`"$outDll`" /Fo:`"$outObj`"$extraLink"

@@ -1,4 +1,7 @@
+#include "ysx_character_service.h"
 #include "ysx_mod_plugin.h"
+#include "ysx_optional_api.h"
+#include "ysx_patch_transaction.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -89,15 +92,7 @@ bool CheckOverrideAssets(const YsXModHostAPI* api) {
 }
 
 bool IsReadableRange(const void* ptr, size_t len) {
-    if (!ptr) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(ptr, &mbi, sizeof(mbi))) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    const DWORD prot = mbi.Protect & 0xFF;
-    if (prot == PAGE_NOACCESS || prot == PAGE_EXECUTE) return false;
-    const uintptr_t start = reinterpret_cast<uintptr_t>(ptr);
-    const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return (start + len) <= end;
+    return ysx_patch::IsReadable(ptr, len);
 }
 
 void RecordKarjaPair(uintptr_t parent_node, uintptr_t child_model) {
@@ -303,7 +298,13 @@ bool InstallSyncMatrixHook(const YsXModHostAPI* api) {
     emit_u64(static_cast<uint64_t>(hook_addr + sizeof(expected)));
 
     std::memcpy(stub, code.data(), code.size());
-    FlushInstructionCache(GetCurrentProcess(), stub, code.size());
+    ysx_patch::TightenExecPage(stub, 4096);
+
+    if (YsXCanClaimPatch(api) &&
+        !api->claim_code_patch(api->mod_id, hook_addr, sizeof(expected), "dana_karja.SyncOneAttachment")) {
+        if (api->log_warn) api->log_warn("DANA", "SYNC_CONFLICT", "SyncOneAttachment range already claimed.");
+        return false;
+    }
 
     DWORD old_prot = 0;
     if (!VirtualProtect(reinterpret_cast<void*>(hook_addr), sizeof(expected), PAGE_EXECUTE_READWRITE, &old_prot)) {
@@ -380,6 +381,12 @@ bool InstallHooks(const YsXModHostAPI* api) {
         int32_t orig_rel = 0;
         std::memcpy(&orig_rel, reinterpret_cast<const void*>(call_site + 1), 4);
 
+        if (YsXCanClaimPatch(api) &&
+            !api->claim_code_patch(api->mod_id, call_site + 1, 4, "dana_karja.AttachChildModel")) {
+            if (api->log_warn) api->log_warn("DANA", "ATTACH_CONFLICT", "AttachChildModel call range already claimed.");
+            return false;
+        }
+
         DWORD old_prot = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(call_site + 1), 4, PAGE_EXECUTE_READWRITE, &old_prot)) {
             if (api->log_warn) api->log_warn("DANA", "PROBE_CALL", "VirtualProtect failed on call FindNode.");
@@ -440,6 +447,17 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
     g_api = api;
     const bool active_this_session = (api->initial_enabled != 0);
     g_dana_enabled.store(active_this_session ? 1u : 0u);
+    if(active_this_session){
+        if(api->api_version<11 || !api->get_service)return 0;
+        auto core=static_cast<const YsXCharacterServiceV1*>(api->get_service("ysx.character",1,nullptr));
+        if(!core || core->size<sizeof(*core))return 0;
+        char slot[128]{};
+        if(!core->owner("asset/common/model/c0010.mdl",slot,sizeof(slot)) || _stricmp(slot,api->mod_id)){
+            g_dana_enabled.store(0);
+            api->log_warn("DANA","SLOT_INACTIVE","Costume group unavailable. Attachment adjustments skipped.");
+            return 1;
+        }
+    }
     const bool assets_ok = CheckOverrideAssets(api);
     if (!active_this_session) {
         // 禁用时不安装挂点 Hook，彻底避免禁用状态仍执行挂点识别及热切换不同步

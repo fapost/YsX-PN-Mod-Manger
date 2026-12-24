@@ -8,7 +8,6 @@ param(
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $srcBuild = if ($BuildDir) { $BuildDir } else { Join-Path $repoRoot "build" }
-$plugRoot = Join-Path $repoRoot "plugins"
 
 if (-not (Test-Path -LiteralPath (Join-Path $GameDir "ysx_pn.exe"))) {
     throw "ysx_pn.exe not found in GameDir: $GameDir"
@@ -19,42 +18,73 @@ if ($running) {
     throw "ysx_pn.exe is currently running. Please close the game before installing."
 }
 
-$winmmSrc = Join-Path $srcBuild "winmm.dll"
-$mgrSrc   = Join-Path $srcBuild "plugins\mod_manager\plugin.dll"
-if (-not (Test-Path -LiteralPath $winmmSrc) -or -not (Test-Path -LiteralPath $mgrSrc)) {
-    throw "Build outputs not found in $srcBuild. Run .\scripts\build.ps1 first."
-}
-
-Copy-Item -LiteralPath $winmmSrc -Destination (Join-Path $GameDir "winmm.dll") -Force
-Write-Host "  [OK] Deployed winmm.dll" -ForegroundColor Green
-
-$mgrDstDir = Join-Path $GameDir "YsX PN Mod\mods\mod_manager"
-New-Item -ItemType Directory -Path $mgrDstDir -Force | Out-Null
-Copy-Item -LiteralPath $mgrSrc -Destination (Join-Path $mgrDstDir "plugin.dll") -Force
-$mgrIni = Join-Path $plugRoot "mod_manager\mod.ini"
-if (Test-Path -LiteralPath $mgrIni) {
-    Copy-Item -LiteralPath $mgrIni -Destination (Join-Path $mgrDstDir "mod.ini") -Force
-}
-Write-Host "  [OK] Deployed YsX PN Mod\mods\mod_manager" -ForegroundColor Green
-
-if (-not $CoreOnly) {
-    $builtPlugins = Join-Path $srcBuild "plugins"
-    Get-ChildItem -LiteralPath $builtPlugins -Directory | Where-Object { $_.Name -ine "mod_manager" } | ForEach-Object {
-        $dll = Join-Path $_.FullName "plugin.dll"
-        if (-not (Test-Path -LiteralPath $dll)) { return }
-        $dstDir = Join-Path $GameDir ("YsX PN Mod\mods\" + $_.Name)
-        New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
-        Copy-Item -LiteralPath $dll -Destination (Join-Path $dstDir "plugin.dll") -Force
-        $srcMetaDir = Join-Path $plugRoot $_.Name
-        foreach ($cfgName in @("mod.ini", "config.ini")) {
-            $cfgSrc = Join-Path $srcMetaDir $cfgName
-            $cfgDst = Join-Path $dstDir $cfgName
-            if ((Test-Path -LiteralPath $cfgSrc) -and ($cfgName -eq "mod.ini" -or -not (Test-Path -LiteralPath $cfgDst))) {
-                Copy-Item -LiteralPath $cfgSrc -Destination $cfgDst -Force
+$GameDir = (Resolve-Path -LiteralPath $GameDir).Path
+$job = Join-Path $GameDir (".ysx-install-" + [guid]::NewGuid().ToString("N"))
+New-Item -ItemType Directory -Path $job -ErrorAction Stop | Out-Null
+$stage = Join-Path $job "new"
+$backup = Join-Path $job "previous"
+$done = [Collections.Generic.List[object]]::new()
+$keep = $false
+try {
+    & "$PSScriptRoot\stage.ps1" -StageDir $stage -SrcBuild $srcBuild -CoreOnly:$CoreOnly
+    $cfg = "YsX PN Mod\mods.cfg"
+    $oldCfg = Join-Path $GameDir $cfg
+    $newCfg = Join-Path $stage $cfg
+    if (Test-Path -LiteralPath $oldCfg -PathType Leaf) {
+        $text = [IO.File]::ReadAllText($oldCfg)
+        foreach ($line in [IO.File]::ReadAllLines($newCfg)) {
+            $key = $line.Split('=')[0]
+            if ($text -notmatch ("(?im)^\s*" + [regex]::Escape($key) + "\s*=")) {
+                if ($text.Length -and !$text.EndsWith([Environment]::NewLine) -and !$text.EndsWith([char]10)) {
+                    $text += [Environment]::NewLine
+                }
+                $text += $line + [Environment]::NewLine
             }
         }
-        Write-Host "  [OK] Deployed YsX PN Mod\mods\$($_.Name)" -ForegroundColor Green
+        if ($text -eq [IO.File]::ReadAllText($oldCfg)) { [IO.File]::Copy($oldCfg,$newCfg,$true) }
+        else { [IO.File]::WriteAllText($newCfg,$text,[Text.UTF8Encoding]::new($false)) }
+    }
+    $plan = foreach ($file in Get-ChildItem -LiteralPath $stage -File -Recurse) {
+        $rel = $file.FullName.Substring($stage.Length+1)
+        $dest = Join-Path $GameDir $rel
+        for ($path=$dest; $path -ne $GameDir; $path=Split-Path -Parent $path) {
+            if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "Linked install path: $path"
+            }
+        }
+        $exists = [IO.File]::Exists($dest)
+        if ($exists -and $file.Name -in @("config.ini","character.ini","resource_trace.ini")) { continue }
+        $hash = (Get-FileHash -LiteralPath $file.FullName).Hash
+        if ($exists -and (Get-FileHash -LiteralPath $dest).Hash -eq $hash) { continue }
+        [pscustomobject]@{ source=$file.FullName; dest=$dest; previous=(Join-Path $backup $rel)
+                            exists=$exists; hash=$hash; last=($rel -eq "winmm.dll") }
+    }
+    foreach ($item in ($plan | Sort-Object last,dest)) {
+        New-Item -ItemType Directory -Force -Path (Split-Path -Parent $item.dest) | Out-Null
+        if ($item.exists) {
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $item.previous) | Out-Null
+            [IO.File]::Replace($item.source,$item.dest,$item.previous)
+        } else { [IO.File]::Move($item.source,$item.dest) }
+        $done.Add($item)
+        if ((Get-FileHash -LiteralPath $item.dest).Hash -ne $item.hash) { throw "Verification failed: $($item.dest)" }
+    }
+    Write-Host "[DONE] Verified $($done.Count) changed files -> $GameDir"
+} catch {
+    $failure = $_
+    for ($i=$done.Count-1; $i -ge 0; $i--) {
+        $item=$done[$i]
+        try {
+            if ((Get-FileHash -LiteralPath $item.dest).Hash -ne $item.hash) { throw "File changed during rollback" }
+            if ($item.exists) { [IO.File]::Replace($item.previous,$item.dest,$item.source) }
+            else { [IO.File]::Move($item.dest,$item.source) }
+        } catch {
+            $keep=$true
+            Write-Warning "Restore manually from $job for $($item.dest): $_"
+        }
+    }
+    throw $failure
+} finally {
+    if (!$keep -and (Split-Path -Parent (Resolve-Path -LiteralPath $job).Path) -eq $GameDir) {
+        Remove-Item -LiteralPath $job -Recurse -Force
     }
 }
-
-Write-Host "[DONE] Installation complete -> $GameDir" -ForegroundColor Cyan

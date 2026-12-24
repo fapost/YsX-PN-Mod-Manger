@@ -24,6 +24,7 @@ enum class BootstrapState : int {
     TimedOut     = 5
 };
 
+INIT_ONCE g_winmm_once = INIT_ONCE_STATIC_INIT;
 HMODULE g_real_winmm = nullptr;
 HMODULE g_core_mgr_module = nullptr; // Resident for process lifetime; never FreeLibrary while game is running
 
@@ -33,17 +34,19 @@ std::once_flag g_bootstrap_once;
 std::atomic<int> g_boot_state{static_cast<int>(BootstrapState::Waiting)};
 std::atomic<bool> g_iat_installed{false};
 
-HMODULE EnsureRealWinmm() {
-    if (g_real_winmm) {
-        return g_real_winmm;
-    }
+BOOL CALLBACK InitRealWinmmOnce(PINIT_ONCE, PVOID, PVOID*) {
     wchar_t sys_dir[MAX_PATH]{};
     UINT len = GetSystemDirectoryW(sys_dir, MAX_PATH);
     if (len == 0 || len >= MAX_PATH - 16) {
-        return nullptr;
+        return TRUE;
     }
     std::wstring path = std::wstring(sys_dir) + L"\\winmm.dll";
     g_real_winmm = LoadLibraryW(path.c_str());
+    return TRUE;
+}
+
+HMODULE EnsureRealWinmm() {
+    InitOnceExecuteOnce(&g_winmm_once, InitRealWinmmOnce, nullptr, nullptr);
     return g_real_winmm;
 }
 
@@ -158,7 +161,7 @@ void LoadCoreModManagerOnce(bool from_main_thread) {
         if (!get_abi_fn || !bootstrap_v1_fn) {
             g_boot_state.store(static_cast<int>(BootstrapState::Failed), std::memory_order_release);
             AppendBootstrapLog("WARN", "CORE_ABI_MISMATCH",
-                               "Core MOD Manager is missing YsXCore_GetABIVersion / YsXCore_BootstrapV1 (update mod_manager\\plugin.dll to match winmm.dll v1.6+).");
+                               "Core MOD Manager is missing YsXCore_GetABIVersion / YsXCore_BootstrapV1 (update mod_manager\\plugin.dll to match winmm.dll v1.8+).");
             return;
         }
 
@@ -322,13 +325,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID lpvReser
         HANDLE th = CreateThread(nullptr, 0, BootstrapWatchdogThread, nullptr, 0, nullptr);
         if (th) CloseHandle(th);
     } else if (ul_reason_for_call == DLL_PROCESS_DETACH) {
-        // Core MOD Manager is intentionally resident for the game process lifetime (hot-unloading
-        // hooks/overlay mid-process is unsupported). Never FreeLibrary(g_core_mgr_module) or run
-        // third-party plugin shutdown inside DllMain under Loader Lock.
-        if (lpvReserved == nullptr && g_real_winmm) {
-            FreeLibrary(g_real_winmm);
-            g_real_winmm = nullptr;
-        }
+        // Core MOD Manager and system winmm.dll are intentionally resident for process lifetime.
+        // Never call FreeLibrary() or run third-party plugin shutdown inside DllMain under Loader Lock.
     }
     return TRUE;
 }

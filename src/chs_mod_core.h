@@ -5,10 +5,13 @@
 #include <string>
 #include <vector>
 
+struct YsXCustomLanguageDesc;
+struct YsXModItemDesc;
+
 namespace chs_mod {
 
 constexpr int kHostVersionMajor = 1;
-constexpr int kHostVersionMinor = 6;
+constexpr int kHostVersionMinor = 8;
 constexpr const char* kLogPath = "YsX PN Mod\\logs\\chs_mod.log";
 
 enum class OverlayCapState : int {
@@ -25,6 +28,7 @@ struct HostCapabilities {
     bool return_to_title_available = false;
     bool qpc_hook_available = false;
     bool raw_input_hook_available = false;
+    bool lang_registry_available = false;
 
     OverlayCapState GetOverlayState() const {
         return static_cast<OverlayCapState>(overlay_state.load(std::memory_order_acquire));
@@ -57,7 +61,7 @@ std::string GetExeDir();
 // 在目标地址 +/-2GB 内分配可执行 RWX 内存（供 rel32 trampoline 使用）
 void* AllocNearModuleExec(uintptr_t anchor, size_t size);
 
-// 通用 PE IAT Hook 工具（支持 OriginalFirstThunk 回退）
+// 通用 PE IAT Hook 工具（按 OriginalFirstThunk 解析导入名表；无 OFT 时安全跳过）
 bool PatchIatEntry(void* module_handle, const char* target_dll, const char* func_name,
                    void* hook_fn, void** out_orig);
 
@@ -65,13 +69,24 @@ bool PatchIatEntry(void* module_handle, const char* target_dll, const char* func
 bool InstallGenericVfsHook();
 bool IsGenericVfsAvailable();
 
+// 通用动态语言注册表服务（多语言 MOD 共存，零硬编码枚举值，仅在有自定义语言注册时原子提交补丁）
+bool ProbeLanguageRegistry();
+bool IsLanguageRegistryAvailable();
+int32_t RegisterCustomLanguage(const YsXCustomLanguageDesc* desc);
+void RevokeCustomLanguagesForMod(const std::string& mod_id);
+bool HasRegisteredCustomLanguages();
+bool FinalizeLanguageRegistry(std::vector<std::string>* out_registered_mod_ids = nullptr);
+int32_t GetActiveGameLanguage();
+int GetActiveGameLanguageProvider(char* out_mod_id, size_t out_cap);
+
+
 // MOD 管理器（核心 MOD：YsX PN Mod\mods\mod_manager\plugin.dll）
 int InitModManager(bool from_main_thread, const char* core_mod_id = nullptr);
 void LoadEarlyPluginsOnce();
 void ShutdownModManager();
 
 // 统一 VFS 路径解析（按 priority DESC, mod_id ASC 统一仲裁插件 VFS 拦截器与通用 MOD override/ 索引）
-bool ResolveUnifiedVfsPath(const char* local_path, int mode, char* out_rel_path, size_t out_cap);
+bool ResolveUnifiedVfsPath(const char* local_path, int mode, char* out_rel_path, size_t out_cap, std::string* provider = nullptr);
 
 void StartModOverlay();
 

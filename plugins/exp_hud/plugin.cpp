@@ -2,12 +2,11 @@
 #define NOMINMAX
 #endif
 #include "ysx_mod_plugin.h"
-#include "ysx_overlay_quad.h"
+#include "ysx_optional_api.h"
+#include "ysx_ui_service.h"
+#include "ysx_patch_transaction.h"
 
 #include <windows.h>
-#include <d3d11.h>
-#include <dxgi.h>
-#include <d3dcompiler.h>
 
 #include <algorithm>
 #include <atomic>
@@ -18,10 +17,6 @@
 #include <string>
 
 #pragma comment(lib, "user32.lib")
-#pragma comment(lib, "gdi32.lib")
-#pragma comment(lib, "d3d11.lib")
-#pragma comment(lib, "dxgi.lib")
-#pragma comment(lib, "d3dcompiler.lib")
 
 namespace {
 
@@ -84,7 +79,15 @@ struct HudConfig {
     int show_bar_flash = 1;
     int show_level_up = 1;
 };
+SRWLOCK g_cfg_lock = SRWLOCK_INIT;
 HudConfig g_cfg;
+
+HudConfig GetConfigSnapshot() {
+    AcquireSRWLockShared(&g_cfg_lock);
+    HudConfig copy = g_cfg;
+    ReleaseSRWLockShared(&g_cfg_lock);
+    return copy;
+}
 
 // Shared state updated by game thread in OnSetExpBarRatio, read by Present thread
 SRWLOCK g_state_lock = SRWLOCK_INIT;
@@ -143,25 +146,29 @@ void LoadConfig() {
     std::wstring wpath = Utf8ToWide(g_mod_dir + "config.ini");
     if (wpath.empty()) return;
     const wchar_t* wp = wpath.c_str();
-    g_cfg.bar_right_margin    = GetPrivateProfileIntW(L"Layout", L"bar_right_margin",    g_cfg.bar_right_margin,    wp);
-    g_cfg.bar_bottom_margin   = GetPrivateProfileIntW(L"Layout", L"bar_bottom_margin",   g_cfg.bar_bottom_margin,   wp);
-    g_cfg.bar_width           = GetPrivateProfileIntW(L"Layout", L"bar_width",           g_cfg.bar_width,           wp);
-    g_cfg.bar_height          = GetPrivateProfileIntW(L"Layout", L"bar_height",          g_cfg.bar_height,          wp);
-    g_cfg.text_offset_x       = GetPrivateProfileIntW(L"Layout", L"text_offset_x",       g_cfg.text_offset_x,       wp);
-    g_cfg.text_offset_y       = GetPrivateProfileIntW(L"Layout", L"text_offset_y",       g_cfg.text_offset_y,       wp);
-    g_cfg.font_size           = GetPrivateProfileIntW(L"Layout", L"font_size",           g_cfg.font_size,           wp);
-    g_cfg.aspect_safe_16_9    = GetPrivateProfileIntW(L"Layout", L"aspect_safe_16_9",    g_cfg.aspect_safe_16_9,    wp);
-    g_cfg.ui_scale            = ReadIniFloatW(L"Layout", L"ui_scale",    g_cfg.ui_scale,    wp);
-    g_cfg.pos_x_ratio         = ReadIniFloatW(L"Layout", L"pos_x_ratio", g_cfg.pos_x_ratio, wp);
-    g_cfg.pos_y_ratio         = ReadIniFloatW(L"Layout", L"pos_y_ratio", g_cfg.pos_y_ratio, wp);
-    g_cfg.hud_timeout_ms        = GetPrivateProfileIntW(L"Sync",   L"hud_timeout_ms",        g_cfg.hud_timeout_ms,        wp);
-    g_cfg.exp_baseline_stale_ms = GetPrivateProfileIntW(L"Sync",   L"exp_baseline_stale_ms", g_cfg.exp_baseline_stale_ms, wp);
-    if (g_cfg.exp_baseline_stale_ms < 100) g_cfg.exp_baseline_stale_ms = 100;
-    if (g_cfg.exp_baseline_stale_ms > 60000) g_cfg.exp_baseline_stale_ms = 60000;
-    g_cfg.require_widget_flag   = GetPrivateProfileIntW(L"Sync",   L"require_widget_flag",   g_cfg.require_widget_flag,   wp);
-    g_cfg.show_gain_popup     = GetPrivateProfileIntW(L"Anim",   L"show_gain_popup",     g_cfg.show_gain_popup,     wp);
-    g_cfg.show_bar_flash      = GetPrivateProfileIntW(L"Anim",   L"show_bar_flash",      g_cfg.show_bar_flash,      wp);
-    g_cfg.show_level_up       = GetPrivateProfileIntW(L"Anim",   L"show_level_up",       g_cfg.show_level_up,       wp);
+    HudConfig next{};
+    next.bar_right_margin      = GetPrivateProfileIntW(L"Layout", L"bar_right_margin",      next.bar_right_margin,      wp);
+    next.bar_bottom_margin     = GetPrivateProfileIntW(L"Layout", L"bar_bottom_margin",     next.bar_bottom_margin,     wp);
+    next.bar_width             = GetPrivateProfileIntW(L"Layout", L"bar_width",             next.bar_width,             wp);
+    next.bar_height            = GetPrivateProfileIntW(L"Layout", L"bar_height",            next.bar_height,            wp);
+    next.text_offset_x         = GetPrivateProfileIntW(L"Layout", L"text_offset_x",         next.text_offset_x,         wp);
+    next.text_offset_y         = GetPrivateProfileIntW(L"Layout", L"text_offset_y",         next.text_offset_y,         wp);
+    next.font_size             = GetPrivateProfileIntW(L"Layout", L"font_size",             next.font_size,             wp);
+    next.aspect_safe_16_9      = GetPrivateProfileIntW(L"Layout", L"aspect_safe_16_9",      next.aspect_safe_16_9,      wp);
+    next.ui_scale              = ReadIniFloatW(L"Layout", L"ui_scale",    next.ui_scale,    wp);
+    next.pos_x_ratio           = ReadIniFloatW(L"Layout", L"pos_x_ratio", next.pos_x_ratio, wp);
+    next.pos_y_ratio           = ReadIniFloatW(L"Layout", L"pos_y_ratio", next.pos_y_ratio, wp);
+    next.hud_timeout_ms        = GetPrivateProfileIntW(L"Sync",   L"hud_timeout_ms",        next.hud_timeout_ms,        wp);
+    next.exp_baseline_stale_ms = GetPrivateProfileIntW(L"Sync",   L"exp_baseline_stale_ms", next.exp_baseline_stale_ms, wp);
+    if (next.exp_baseline_stale_ms < 100) next.exp_baseline_stale_ms = 100;
+    if (next.exp_baseline_stale_ms > 60000) next.exp_baseline_stale_ms = 60000;
+    next.require_widget_flag   = GetPrivateProfileIntW(L"Sync",   L"require_widget_flag",   next.require_widget_flag,   wp);
+    next.show_gain_popup       = GetPrivateProfileIntW(L"Anim",   L"show_gain_popup",       next.show_gain_popup,       wp);
+    next.show_bar_flash        = GetPrivateProfileIntW(L"Anim",   L"show_bar_flash",        next.show_bar_flash,        wp);
+    next.show_level_up         = GetPrivateProfileIntW(L"Anim",   L"show_level_up",         next.show_level_up,         wp);
+    AcquireSRWLockExclusive(&g_cfg_lock);
+    g_cfg = next;
+    ReleaseSRWLockExclusive(&g_cfg_lock);
 }
 
 // Pure-C SEH wrapper (safe under /EHsc)
@@ -249,10 +256,11 @@ void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret
     int64_t total_exp = 0;
     bool ok = SafeReadExpInfo(status_rsi, g_get_level_entry, &char_id, &lv, &total_exp, &prev_thr, &next_thr);
 
+    const HudConfig cfg_snap = GetConfigSnapshot();
     AcquireSRWLockExclusive(&g_state_lock);
     const ULONGLONG prev_tick = g_state.last_hud_tick_ms;
     const bool was_stale = (prev_tick == 0) ||
-                           (now - prev_tick > static_cast<ULONGLONG>(g_cfg.exp_baseline_stale_ms));
+                           (now - prev_tick > static_cast<ULONGLONG>(cfg_snap.exp_baseline_stale_ms));
     g_state.last_hud_tick_ms = now;
 
     const bool prev_vis = g_state.widget_visible;
@@ -408,7 +416,13 @@ bool InstallHook() {
     emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
     emit_u64(reinterpret_cast<uint64_t>(g_hook_target + 14));
 
-    FlushInstructionCache(GetCurrentProcess(), g_trampoline, static_cast<SIZE_T>(p - g_trampoline));
+    ysx_patch::TightenExecPage(g_trampoline, static_cast<SIZE_T>(p - g_trampoline));
+
+    if (YsXCanClaimPatch(g_api) &&
+        !g_api->claim_code_patch(g_api->mod_id, reinterpret_cast<uintptr_t>(g_hook_target), 14, "exp_hud.SetExpBarRatio")) {
+        LogWarn("PATCH_CONFLICT", "SetExpBarRatio range already claimed by another MOD.");
+        return false;
+    }
 
     // Patch target with 14-byte absolute jump to trampoline
     DWORD old_prot = 0;
@@ -445,230 +459,15 @@ void RemoveHook() {
     g_hook_installed = false;
 }
 
-// ---------- Lightweight D3D11 + GDI ARGB32 HUD Overlay ----------
-struct RenderRes {
-    ID3D11Device* dev = nullptr;
-    ysx_overlay::QuadPipeline quad{};
-    ID3D11Texture2D* tex = nullptr;
-    ID3D11ShaderResourceView* srv = nullptr;
-    int tex_w = 0;
-    int tex_h = 0;
+// ---------- HUD Rendering Delegated to core_ui (ysx.ui v1) ----------
+const YsXUiServiceV1* g_ui = nullptr;
+uint32_t g_hud_layer_id = 0;
+YsXUiSurface* g_surface = nullptr;
+int g_surf_w = 0;
+int g_surf_h = 0;
 
-    HDC mem_dc = nullptr;
-    HBITMAP dib = nullptr;
-    HGDIOBJ old_bmp = nullptr;
-    uint32_t* bits = nullptr;
-
-    HDC tmp_dc = nullptr;
-    HFONT font_cache[4]{};
-    int font_cache_px[4]{};
-    int font_cache_next = 0;
-};
-RenderRes g_rr;
-
-void ReleaseRenderRes() {
-    if (g_rr.tmp_dc) {
-        DeleteDC(g_rr.tmp_dc);
-    }
-    for (int i = 0; i < 4; ++i) {
-        if (g_rr.font_cache[i]) DeleteObject(g_rr.font_cache[i]);
-    }
-    if (g_rr.mem_dc) {
-        if (g_rr.old_bmp) SelectObject(g_rr.mem_dc, g_rr.old_bmp);
-        if (g_rr.dib) DeleteObject(g_rr.dib);
-        DeleteDC(g_rr.mem_dc);
-    }
-    if (g_rr.srv) { g_rr.srv->Release(); g_rr.srv = nullptr; }
-    if (g_rr.tex) { g_rr.tex->Release(); g_rr.tex = nullptr; }
-    g_rr.quad.Release();
-    g_rr = RenderRes{};
-}
-
-bool EnsureRenderRes(ID3D11Device* dev, int w, int h) {
-    if (g_rr.dev != dev) {
-        ReleaseRenderRes();
-        g_rr.dev = dev;
-        if (!g_rr.quad.Init(dev, D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_BLEND_ONE)) {
-            return false;
-        }
-    }
-
-    if (g_rr.tex_w != w || g_rr.tex_h != h) {
-        if (g_rr.srv) { g_rr.srv->Release(); g_rr.srv = nullptr; }
-        if (g_rr.tex) { g_rr.tex->Release(); g_rr.tex = nullptr; }
-        if (g_rr.mem_dc) {
-            if (g_rr.old_bmp) SelectObject(g_rr.mem_dc, g_rr.old_bmp);
-            if (g_rr.dib) DeleteObject(g_rr.dib);
-            DeleteDC(g_rr.mem_dc);
-            g_rr.mem_dc = nullptr; g_rr.dib = nullptr; g_rr.old_bmp = nullptr; g_rr.bits = nullptr;
-        }
-
-        if (!ysx_overlay::CreateDynamicBgraTexture(dev, w, h, &g_rr.tex, &g_rr.srv)) return false;
-
-        BITMAPINFO bmi{};
-        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-        bmi.bmiHeader.biWidth = w;
-        bmi.bmiHeader.biHeight = -h; // top-down
-        bmi.bmiHeader.biPlanes = 1;
-        bmi.bmiHeader.biBitCount = 32;
-        bmi.bmiHeader.biCompression = BI_RGB;
-        g_rr.mem_dc = CreateCompatibleDC(nullptr);
-        g_rr.dib = CreateDIBSection(g_rr.mem_dc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&g_rr.bits), nullptr, 0);
-        if (!g_rr.dib || !g_rr.bits) return false;
-        g_rr.old_bmp = SelectObject(g_rr.mem_dc, g_rr.dib);
-
-        g_rr.tex_w = w;
-        g_rr.tex_h = h;
-    }
-    return g_rr.quad.vs && g_rr.quad.ps && g_rr.quad.il && g_rr.quad.vb && g_rr.srv && g_rr.bits;
-}
-
-// Blend a premultiplied pixel (r,g,b,a in 0..255) over dst (BGRA premul)
-inline void BlendPixel(uint32_t& dst, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    if (a == 0) return;
-    if (a == 255) {
-        dst = (uint32_t(a) << 24) | (uint32_t(r) << 16) | (uint32_t(g) << 8) | uint32_t(b);
-        return;
-    }
-    uint32_t inv = 255 - a;
-    uint32_t dr = (dst >> 16) & 0xFF;
-    uint32_t dg = (dst >> 8) & 0xFF;
-    uint32_t db = dst & 0xFF;
-    uint32_t da = (dst >> 24) & 0xFF;
-    uint32_t out_r = std::min<uint32_t>(255, (r * a + dr * inv) / 255);
-    uint32_t out_g = std::min<uint32_t>(255, (g * a + dg * inv) / 255);
-    uint32_t out_b = std::min<uint32_t>(255, (b * a + db * inv) / 255);
-    uint32_t out_a = std::min<uint32_t>(255, a + (da * inv) / 255);
-    dst = (out_a << 24) | (out_r << 16) | (out_g << 8) | out_b;
-}
-
-void FillRectAlpha(int x, int y, int rw, int rh, uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
-    int x0 = std::max(0, x);
-    int y0 = std::max(0, y);
-    int x1 = std::min(g_rr.tex_w, x + rw);
-    int y1 = std::min(g_rr.tex_h, y + rh);
-    for (int py = y0; py < y1; ++py) {
-        uint32_t* row = g_rr.bits + py * g_rr.tex_w;
-        for (int px = x0; px < x1; ++px) {
-            BlendPixel(row[px], r, g, b, a);
-        }
-    }
-}
-
-HFONT GetCachedFont(int font_px) {
-    for (int i = 0; i < 4; ++i) {
-        if (g_rr.font_cache_px[i] == font_px && g_rr.font_cache[i]) {
-            return g_rr.font_cache[i];
-        }
-    }
-    HFONT font = CreateFontW(-font_px, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
-                             DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-                             ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Microsoft YaHei UI");
-    if (!font) return nullptr;
-    int slot = g_rr.font_cache_next % 4;
-    if (g_rr.font_cache[slot]) DeleteObject(g_rr.font_cache[slot]);
-    g_rr.font_cache[slot] = font;
-    g_rr.font_cache_px[slot] = font_px;
-    g_rr.font_cache_next = (slot + 1) % 4;
-    return font;
-}
-
-// Render crisp outlined text using a cached DC/font and temporary grayscale mask DIB
-void DrawOutlinedText(int x, int y, int font_px, const wchar_t* text,
-                      uint8_t fr, uint8_t fg, uint8_t fb, uint8_t fa,
-                      bool align_right = false) {
-    if (!text || !text[0] || fa == 0) return;
-
-    if (!g_rr.tmp_dc) {
-        g_rr.tmp_dc = CreateCompatibleDC(nullptr);
-        if (!g_rr.tmp_dc) return;
-    }
-    HDC tmp_dc = g_rr.tmp_dc;
-    HFONT font = GetCachedFont(font_px);
-    if (!font) return;
-    HGDIOBJ old_font = SelectObject(tmp_dc, font);
-
-    SIZE sz{};
-    GetTextExtentPoint32W(tmp_dc, text, static_cast<int>(wcslen(text)), &sz);
-    int pad = 3;
-    int mw = sz.cx + pad * 2;
-    int mh = sz.cy + pad * 2;
-    if (mw <= 0 || mh <= 0 || mw > 1024 || mh > 256) {
-        SelectObject(tmp_dc, old_font);
-        return;
-    }
-
-    BITMAPINFO bmi{};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = mw;
-    bmi.bmiHeader.biHeight = -mh;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    uint32_t* mbits = nullptr;
-    HBITMAP mbmp = CreateDIBSection(tmp_dc, &bmi, DIB_RGB_COLORS, reinterpret_cast<void**>(&mbits), nullptr, 0);
-    if (!mbmp || !mbits) {
-        SelectObject(tmp_dc, old_font);
-        return;
-    }
-    HGDIOBJ old_mbmp = SelectObject(tmp_dc, mbmp);
-    std::memset(mbits, 0, static_cast<size_t>(mw) * mh * 4);
-    SetBkMode(tmp_dc, TRANSPARENT);
-    SetTextColor(tmp_dc, RGB(255, 255, 255));
-    TextOutW(tmp_dc, pad, pad, text, static_cast<int>(wcslen(text)));
-    GdiFlush();
-
-    int draw_x = align_right ? (x - sz.cx - pad) : (x - pad);
-    int draw_y = y - pad;
-
-    // 1px dark outline pass (8-neighborhood max alpha)
-    uint8_t outline_a = static_cast<uint8_t>((int(fa) * 235) / 255);
-    for (int my = 0; my < mh; ++my) {
-        int dy = draw_y + my;
-        if (dy < 0 || dy >= g_rr.tex_h) continue;
-        for (int mx = 0; mx < mw; ++mx) {
-            int dx = draw_x + mx;
-            if (dx < 0 || dx >= g_rr.tex_w) continue;
-            uint8_t max_cov = 0;
-            for (int oy = -1; oy <= 1; ++oy) {
-                int ny = my + oy;
-                if (ny < 0 || ny >= mh) continue;
-                for (int ox = -1; ox <= 1; ++ox) {
-                    int nx = mx + ox;
-                    if (nx < 0 || nx >= mw) continue;
-                    uint8_t cov = static_cast<uint8_t>((mbits[ny * mw + nx] >> 8) & 0xFF);
-                    if (cov > max_cov) max_cov = cov;
-                }
-            }
-            if (max_cov > 24) {
-                uint8_t a = static_cast<uint8_t>((int(max_cov) * outline_a) / 255);
-                BlendPixel(g_rr.bits[dy * g_rr.tex_w + dx], 12, 12, 16, a);
-            }
-        }
-    }
-
-    // Main foreground pass
-    for (int my = 0; my < mh; ++my) {
-        int dy = draw_y + my;
-        if (dy < 0 || dy >= g_rr.tex_h) continue;
-        for (int mx = 0; mx < mw; ++mx) {
-            int dx = draw_x + mx;
-            if (dx < 0 || dx >= g_rr.tex_w) continue;
-            uint8_t cov = static_cast<uint8_t>((mbits[my * mw + mx] >> 8) & 0xFF);
-            if (cov > 0) {
-                uint8_t a = static_cast<uint8_t>((int(cov) * fa) / 255);
-                BlendPixel(g_rr.bits[dy * g_rr.tex_w + dx], fr, fg, fb, a);
-            }
-        }
-    }
-
-    SelectObject(tmp_dc, old_mbmp);
-    DeleteObject(mbmp);
-    SelectObject(tmp_dc, old_font);
-}
-
-void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw, int ch) {
-    if (!g_enabled.load(std::memory_order_relaxed) || !swapchain_ptr || !device_ptr || !context_ptr || cw <= 0 || ch <= 0)
+void OnRenderHudLayer(const YsXUiRenderContext* ctx, void*) {
+    if (!g_enabled.load(std::memory_order_relaxed) || !g_ui || !ctx || ctx->screen_width <= 0 || ctx->screen_height <= 0)
         return;
 
     ExpState s{};
@@ -677,8 +476,6 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
     ReleaseSRWLockShared(&g_state_lock);
 
     const ULONGLONG now = GetTickCount64();
-    const ULONGLONG timeout_ms = static_cast<ULONGLONG>(std::max(40, g_cfg.hud_timeout_ms));
-
     if (!s.valid) return;
 
     // Hot-reload config.ini only when file write time changes (checked every 500ms).
@@ -704,31 +501,36 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
         }
     }
 
-    // Native HUD show/hide sync: hide if updater stopped OR player_hpbar "root" node alpha (W[0x08]+0x68) is 0.
-    if (s.last_hud_tick_ms == 0 || (now - s.last_hud_tick_ms) > timeout_ms) {
-        return;
-    }
-    const float eff_alpha = g_cfg.require_widget_flag ? std::max(0.0f, std::min(1.0f, s.root_alpha)) : 1.0f;
-    if (g_cfg.require_widget_flag && (!s.widget_visible || eff_alpha <= 0.01f)) {
-        return;
-    }
+    const HudConfig cfg = GetConfigSnapshot();
+    const ULONGLONG timeout_ms = static_cast<ULONGLONG>(std::max(40, cfg.hud_timeout_ms));
+    if (s.last_hud_tick_ms == 0 || (now - s.last_hud_tick_ms) > timeout_ms) return;
+    const float eff_alpha = cfg.require_widget_flag ? std::max(0.0f, std::min(1.0f, s.root_alpha)) : 1.0f;
+    if (cfg.require_widget_flag && (!s.widget_visible || eff_alpha <= 0.01f)) return;
 
-    auto* sc  = static_cast<IDXGISwapChain*>(swapchain_ptr);
-    auto* dev = static_cast<ID3D11Device*>(device_ptr);
-    auto* ctx = static_cast<ID3D11DeviceContext*>(context_ptr);
-
-    // Uniform scale anchored to 1920x1080 backbuffer pixels * optional ui_scale
-    const float user_scale = std::max(0.5f, std::min(2.0f, g_cfg.ui_scale));
+    const int cw = ctx->screen_width;
+    const int ch = ctx->screen_height;
+    const float user_scale = std::max(0.5f, std::min(2.0f, cfg.ui_scale));
     const float scale = std::max(0.5f, std::min(static_cast<float>(cw) / 1920.0f, static_cast<float>(ch) / 1080.0f)) * user_scale;
     const int tex_w = std::max(240, static_cast<int>(std::lround(420.0f * scale)));
     const int tex_h = std::max(80,  static_cast<int>(std::lround(112.0f * scale)));
 
-    const bool dev_or_size_changed = (g_rr.dev != dev || g_rr.tex_w != tex_w || g_rr.tex_h != tex_h);
-    if (!EnsureRenderRes(dev, tex_w, tex_h)) return;
+    bool size_changed = false;
+    if (!g_surface) {
+        g_surface = g_ui->create_surface(tex_w, tex_h);
+        if (!g_surface) return;
+        g_surf_w = tex_w;
+        g_surf_h = tex_h;
+        size_changed = true;
+    } else if (g_surf_w != tex_w || g_surf_h != tex_h) {
+        if (!g_ui->resize_surface(g_surface, tex_w, tex_h)) return;
+        g_surf_w = tex_w;
+        g_surf_h = tex_h;
+        size_changed = true;
+    }
 
-    const bool flash_active = (g_cfg.show_bar_flash && s.flash_start_ms > 0 && (now - s.flash_start_ms) < 750);
-    const bool gain_active  = (g_cfg.show_gain_popup && s.gain_start_ms > 0 && s.gain_amount > 0 && (now - s.gain_start_ms) < 1450);
-    const bool lvup_active  = (g_cfg.show_level_up && s.levelup_start_ms > 0 && (now - s.levelup_start_ms) < 2100);
+    const bool flash_active = (cfg.show_bar_flash && s.flash_start_ms > 0 && (now - s.flash_start_ms) < 750);
+    const bool gain_active  = (cfg.show_gain_popup && s.gain_start_ms > 0 && s.gain_amount > 0 && (now - s.gain_start_ms) < 1450);
+    const bool lvup_active  = (cfg.show_level_up && s.levelup_start_ms > 0 && (now - s.levelup_start_ms) < 2100);
     const bool any_anim     = flash_active || gain_active || lvup_active;
     const uint8_t base_a    = static_cast<uint8_t>(std::lround(255.0f * eff_alpha));
 
@@ -746,181 +548,108 @@ void OnPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw,
         int font_size = 0;
         bool last_had_anim = false;
     };
-    struct VbCacheKey {
-        bool valid = false;
-        int cw = 0;
-        int ch = 0;
-        int tex_w = 0;
-        int tex_h = 0;
-        int right_margin = 0;
-        int bottom_margin = 0;
-        int aspect_safe = 1;
-        float ui_scale = 1.0f;
-        float pos_x_ratio = -1.0f;
-        float pos_y_ratio = -1.0f;
-    };
     static TexCacheKey s_tex_key{};
-    static VbCacheKey  s_vb_key{};
 
     const bool tex_dirty =
-        dev_or_size_changed || cfg_changed || any_anim || s_tex_key.last_had_anim ||
+        size_changed || cfg_changed || any_anim || s_tex_key.last_had_anim ||
         !s_tex_key.valid ||
         s_tex_key.cur_in_lv  != s.cur_in_lv ||
         s_tex_key.need_in_lv != s.need_in_lv ||
         s_tex_key.base_a     != base_a ||
         s_tex_key.tex_w      != tex_w ||
         s_tex_key.tex_h      != tex_h ||
-        s_tex_key.bar_w      != g_cfg.bar_width ||
-        s_tex_key.bar_h      != g_cfg.bar_height ||
-        s_tex_key.text_ox    != g_cfg.text_offset_x ||
-        s_tex_key.text_oy    != g_cfg.text_offset_y ||
-        s_tex_key.font_size  != g_cfg.font_size;
+        s_tex_key.bar_w      != cfg.bar_width ||
+        s_tex_key.bar_h      != cfg.bar_height ||
+        s_tex_key.text_ox    != cfg.text_offset_x ||
+        s_tex_key.text_oy    != cfg.text_offset_y ||
+        s_tex_key.font_size  != cfg.font_size;
 
     if (tex_dirty) {
-        std::memset(g_rr.bits, 0, static_cast<size_t>(tex_w) * tex_h * 4);
+        g_ui->surface_clear(g_surface);
 
-        const int bar_w = static_cast<int>(std::lround(g_cfg.bar_width * scale));
-        const int bar_h = std::max(2, static_cast<int>(std::lround(g_cfg.bar_height * scale)));
+        const int bar_w = static_cast<int>(std::lround(cfg.bar_width * scale));
+        const int bar_h = std::max(2, static_cast<int>(std::lround(cfg.bar_height * scale)));
         const int bar_x = tex_w - bar_w - static_cast<int>(std::lround(12.0f * scale));
         const int bar_y = tex_h - bar_h - static_cast<int>(std::lround(10.0f * scale));
 
-        // 1. EXP bar flash / catch-up glow on EXP gain
         if (flash_active) {
-            ULONGLONG dt = now - s.flash_start_ms;
-            float t = static_cast<float>(dt) / 750.0f;
-            float inv = 1.0f - t;
-            uint8_t a = static_cast<uint8_t>(std::lround(210.0f * inv * inv * eff_alpha));
-            int x0 = bar_x + static_cast<int>(std::lround(bar_w * std::min(s.flash_from_ratio, s.ratio)));
+            const ULONGLONG dt = now - s.flash_start_ms;
+            const float t = static_cast<float>(dt) / 750.0f;
+            const float inv = 1.0f - t;
+            const uint8_t a = static_cast<uint8_t>(std::lround(210.0f * inv * inv * eff_alpha));
+            const int x0 = bar_x + static_cast<int>(std::lround(bar_w * std::min(s.flash_from_ratio, s.ratio)));
             int x1 = bar_x + static_cast<int>(std::lround(bar_w * s.ratio));
             if (x1 <= x0) x1 = std::min(bar_x + bar_w, x0 + static_cast<int>(6 * scale));
-            FillRectAlpha(x0, bar_y - 1, x1 - x0, bar_h + 2, 255, 240, 140, a);
+            g_ui->surface_fill_rect(g_surface, x0, bar_y - 1, x1 - x0, bar_h + 2, 255, 240, 140, a);
         }
 
-        // 2. Current / Next EXP readout right above EXP_Bar
-        const int font_px = std::max(9, static_cast<int>(std::lround(g_cfg.font_size * scale)));
+        const int font_px = std::max(9, static_cast<int>(std::lround(cfg.font_size * scale)));
         wchar_t exp_buf[96]{};
         if (s.need_in_lv > 0) {
             swprintf_s(exp_buf, L"%lld / %lld", (long long)s.cur_in_lv, (long long)s.need_in_lv);
         } else {
             swprintf_s(exp_buf, L"MAX");
         }
-        int tx = bar_x + static_cast<int>(std::lround(g_cfg.text_offset_x * scale));
-        int ty = bar_y + static_cast<int>(std::lround(g_cfg.text_offset_y * scale));
-        DrawOutlinedText(tx, ty, font_px, exp_buf, 255, 248, 220, base_a, false);
+        const int tx = bar_x + static_cast<int>(std::lround(cfg.text_offset_x * scale));
+        const int ty = bar_y + static_cast<int>(std::lround(cfg.text_offset_y * scale));
+        g_ui->surface_draw_outlined_text(g_surface, tx, ty, font_px, exp_buf, 255, 248, 220, base_a, 0);
 
-        // 3. Floating "+N EXP" gain animation (anchored to tx/ty so it always follows the EXP readout)
         if (gain_active) {
-            ULONGLONG dt = now - s.gain_start_ms;
-            float t = static_cast<float>(dt) / 1450.0f;
-            float rise = (1.0f - (1.0f - t) * (1.0f - t)) * 28.0f * scale;
-            float alpha_f = (t < 0.65f) ? 1.0f : (1.0f - (t - 0.65f) / 0.35f);
-            uint8_t a = static_cast<uint8_t>(std::lround(255.0f * std::max(0.0f, std::min(1.0f, alpha_f)) * eff_alpha));
+            const ULONGLONG dt = now - s.gain_start_ms;
+            const float t = static_cast<float>(dt) / 1450.0f;
+            const float rise = (1.0f - (1.0f - t) * (1.0f - t)) * 28.0f * scale;
+            const float alpha_f = (t < 0.65f) ? 1.0f : (1.0f - (t - 0.65f) / 0.35f);
+            const uint8_t a = static_cast<uint8_t>(std::lround(255.0f * std::max(0.0f, std::min(1.0f, alpha_f)) * eff_alpha));
             wchar_t gain_buf[64]{};
             swprintf_s(gain_buf, L"+%lld EXP", (long long)s.gain_amount);
-            DrawOutlinedText(tx, ty - static_cast<int>(std::lround(rise + 14.0f * scale)),
-                             std::max(10, static_cast<int>(std::lround((g_cfg.font_size + 1) * scale))),
-                             gain_buf, 255, 214, 72, a, false);
+            g_ui->surface_draw_outlined_text(g_surface, tx, ty - static_cast<int>(std::lround(rise + 14.0f * scale)),
+                                             std::max(10, static_cast<int>(std::lround((cfg.font_size + 1) * scale))),
+                                             gain_buf, 255, 214, 72, a, 0);
         }
 
-        // 4. "LEVEL UP!" flash banner (anchored to tx/ty so it always follows the EXP readout)
         if (lvup_active) {
-            ULONGLONG dt = now - s.levelup_start_ms;
-            float t = static_cast<float>(dt) / 2100.0f;
-            float alpha_f = (t < 0.2f) ? (t / 0.2f) : ((t > 0.72f) ? (1.0f - (t - 0.72f) / 0.28f) : 1.0f);
-            uint8_t a = static_cast<uint8_t>(std::lround(255.0f * std::max(0.0f, std::min(1.0f, alpha_f)) * eff_alpha));
+            const ULONGLONG dt = now - s.levelup_start_ms;
+            const float t = static_cast<float>(dt) / 2100.0f;
+            const float alpha_f = (t < 0.2f) ? (t / 0.2f) : ((t > 0.72f) ? (1.0f - (t - 0.72f) / 0.28f) : 1.0f);
+            const uint8_t a = static_cast<uint8_t>(std::lround(255.0f * std::max(0.0f, std::min(1.0f, alpha_f)) * eff_alpha));
             wchar_t lv_buf[64]{};
             swprintf_s(lv_buf, L"LEVEL UP!  Lv.%d", s.levelup_new_lv);
-            DrawOutlinedText(tx, ty - static_cast<int>(std::lround(28.0f * scale)),
-                             std::max(12, static_cast<int>(std::lround((g_cfg.font_size + 3) * scale))),
-                             lv_buf, 255, 224, 96, a, false);
+            g_ui->surface_draw_outlined_text(g_surface, tx, ty - static_cast<int>(std::lround(28.0f * scale)),
+                                             std::max(12, static_cast<int>(std::lround((cfg.font_size + 3) * scale))),
+                                             lv_buf, 255, 224, 96, a, 0);
         }
 
-        // Upload ARGB buffer to GPU texture
-        ysx_overlay::UploadBgraTexture(ctx, g_rr.tex, g_rr.bits, tex_w, tex_h);
-
-        s_tex_key.valid = true;
-        s_tex_key.cur_in_lv = s.cur_in_lv;
-        s_tex_key.need_in_lv = s.need_in_lv;
-        s_tex_key.base_a = base_a;
-        s_tex_key.tex_w = tex_w;
-        s_tex_key.tex_h = tex_h;
-        s_tex_key.bar_w = g_cfg.bar_width;
-        s_tex_key.bar_h = g_cfg.bar_height;
-        s_tex_key.text_ox = g_cfg.text_offset_x;
-        s_tex_key.text_oy = g_cfg.text_offset_y;
-        s_tex_key.font_size = g_cfg.font_size;
-        s_tex_key.last_had_anim = any_anim;
+        s_tex_key = {true, s.cur_in_lv, s.need_in_lv, base_a, tex_w, tex_h,
+                     cfg.bar_width, cfg.bar_height, cfg.text_offset_x, cfg.text_offset_y,
+                     cfg.font_size, any_anim};
     }
 
-    const bool vb_dirty =
-        dev_or_size_changed || cfg_changed || !s_vb_key.valid ||
-        s_vb_key.cw != cw || s_vb_key.ch != ch ||
-        s_vb_key.tex_w != tex_w || s_vb_key.tex_h != tex_h ||
-        s_vb_key.right_margin != g_cfg.bar_right_margin ||
-        s_vb_key.bottom_margin != g_cfg.bar_bottom_margin ||
-        s_vb_key.aspect_safe != g_cfg.aspect_safe_16_9 ||
-        s_vb_key.ui_scale != g_cfg.ui_scale ||
-        s_vb_key.pos_x_ratio != g_cfg.pos_x_ratio ||
-        s_vb_key.pos_y_ratio != g_cfg.pos_y_ratio;
+    const int safe_left   = cfg.aspect_safe_16_9 ? ctx->safe_left : 0;
+    const int safe_top    = cfg.aspect_safe_16_9 ? ctx->safe_top : 0;
+    const int safe_w      = cfg.aspect_safe_16_9 ? ctx->safe_width : cw;
+    const int safe_h      = cfg.aspect_safe_16_9 ? ctx->safe_height : ch;
+    const int safe_right  = safe_left + safe_w;
+    const int safe_bottom = safe_top + safe_h;
 
-    if (vb_dirty) {
-        // Compute 16:9 safe HUD frame (centers horizontally on 21:9 ultrawide, vertically on 16:10)
-        int safe_w = cw;
-        int safe_h = ch;
-        if (g_cfg.aspect_safe_16_9 != 0) {
-            const int w_from_h = static_cast<int>(std::lround(static_cast<double>(ch) * 16.0 / 9.0));
-            const int h_from_w = static_cast<int>(std::lround(static_cast<double>(cw) * 9.0 / 16.0));
-            if (w_from_h < cw) safe_w = w_from_h;
-            if (h_from_w < ch) safe_h = h_from_w;
-        }
-        const int safe_left   = (cw - safe_w) / 2;
-        const int safe_top    = (ch - safe_h) / 2;
-        const int safe_right  = safe_left + safe_w;
-        const int safe_bottom = safe_top + safe_h;
-
-        int dst_right = 0;
-        int dst_bottom = 0;
-        if (g_cfg.pos_x_ratio >= 0.0f && g_cfg.pos_x_ratio <= 1.0f) {
-            dst_right = safe_left + static_cast<int>(std::lround(safe_w * g_cfg.pos_x_ratio)) + static_cast<int>(std::lround(12.0f * scale));
-        } else {
-            dst_right = safe_right - static_cast<int>(std::lround(g_cfg.bar_right_margin * scale)) + static_cast<int>(std::lround(12.0f * scale));
-        }
-        if (g_cfg.pos_y_ratio >= 0.0f && g_cfg.pos_y_ratio <= 1.0f) {
-            dst_bottom = safe_top + static_cast<int>(std::lround(safe_h * g_cfg.pos_y_ratio)) + static_cast<int>(std::lround(10.0f * scale));
-        } else {
-            dst_bottom = safe_bottom - static_cast<int>(std::lround(g_cfg.bar_bottom_margin * scale)) + static_cast<int>(std::lround(10.0f * scale));
-        }
-
-        g_rr.quad.UpdateRectPixels(ctx,
-                                   static_cast<float>(dst_right - tex_w),
-                                   static_cast<float>(dst_bottom - tex_h),
-                                   static_cast<float>(dst_right),
-                                   static_cast<float>(dst_bottom),
-                                   cw, ch);
-
-        s_vb_key.valid = true;
-        s_vb_key.cw = cw;
-        s_vb_key.ch = ch;
-        s_vb_key.tex_w = tex_w;
-        s_vb_key.tex_h = tex_h;
-        s_vb_key.right_margin = g_cfg.bar_right_margin;
-        s_vb_key.bottom_margin = g_cfg.bar_bottom_margin;
-        s_vb_key.aspect_safe = g_cfg.aspect_safe_16_9;
-        s_vb_key.ui_scale = g_cfg.ui_scale;
-        s_vb_key.pos_x_ratio = g_cfg.pos_x_ratio;
-        s_vb_key.pos_y_ratio = g_cfg.pos_y_ratio;
+    int dst_right = 0;
+    int dst_bottom = 0;
+    if (cfg.pos_x_ratio >= 0.0f && cfg.pos_x_ratio <= 1.0f) {
+        dst_right = safe_left + static_cast<int>(std::lround(safe_w * cfg.pos_x_ratio)) + static_cast<int>(std::lround(12.0f * scale));
+    } else {
+        dst_right = safe_right - static_cast<int>(std::lround(cfg.bar_right_margin * scale)) + static_cast<int>(std::lround(12.0f * scale));
+    }
+    if (cfg.pos_y_ratio >= 0.0f && cfg.pos_y_ratio <= 1.0f) {
+        dst_bottom = safe_top + static_cast<int>(std::lround(safe_h * cfg.pos_y_ratio)) + static_cast<int>(std::lround(10.0f * scale));
+    } else {
+        dst_bottom = safe_bottom - static_cast<int>(std::lround(cfg.bar_bottom_margin * scale)) + static_cast<int>(std::lround(10.0f * scale));
     }
 
-    // D3D11 pipeline state is saved/restored once per frame by host Hook_Present.
-    ID3D11Texture2D* back = nullptr;
-    ID3D11RenderTargetView* rtv = nullptr;
-    if (SUCCEEDED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) && back) {
-        if (SUCCEEDED(dev->CreateRenderTargetView(back, nullptr, &rtv)) && rtv) {
-            g_rr.quad.Draw(ctx, rtv, g_rr.srv, cw, ch);
-            rtv->Release();
-        }
-        back->Release();
-    }
+    g_ui->surface_present(ctx, g_surface,
+                          static_cast<float>(dst_right - tex_w),
+                          static_cast<float>(dst_bottom - tex_h),
+                          static_cast<float>(dst_right),
+                          static_cast<float>(dst_bottom),
+                          tex_dirty ? 1 : 0);
 }
 
 } // namespace
@@ -931,24 +660,40 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
     g_mod_dir = api->mod_dir ? api->mod_dir : "";
     g_enabled.store(api->initial_enabled != 0, std::memory_order_release);
 
-    if (api->api_version < 2 ||
-        api->struct_size < offsetof(YsXModHostAPI, register_present_callback) + sizeof(api->register_present_callback) ||
-        !api->register_present_callback) {
-        LogWarn("NO_PRESENT_API", "Host winmm.dll API version < 2; HUD overlay disabled.");
+    if (api->api_version < 9u ||
+        api->struct_size < offsetof(YsXModHostAPI, get_service) + sizeof(api->get_service) ||
+        !api->get_service) {
+        LogWarn("OLD_HOST", "EXP HUD requires Host API >= v9 (Service Registry).");
+        return 0;
+    }
+
+    g_ui = static_cast<const YsXUiServiceV1*>(api->get_service(YSX_UI_SERVICE_NAME, 1u, nullptr));
+    if (!g_ui || !g_ui->register_hud_layer || !g_ui->create_surface || !g_ui->surface_present) {
+        LogWarn("NO_CORE_UI", "Required service 'ysx.ui' v1 (core_ui) is not loaded.");
+        if (api->report_status) api->report_status(api->mod_id, YSX_MOD_STATUS_FAILED, "缺少 core_ui");
         return 0;
     }
 
     LoadConfig();
     if (!InstallHook()) {
-        if (api->api_version >= 5u &&
-            api->struct_size >= offsetof(YsXModHostAPI, report_status) + sizeof(api->report_status) &&
-            api->report_status) {
-            api->report_status(api->mod_id, YSX_MOD_STATUS_FAILED, "Hook失败");
-        }
+        if (api->report_status) api->report_status(api->mod_id, YSX_MOD_STATUS_FAILED, "Hook失败");
         return 0;
     }
-    api->register_present_callback(api->mod_id, &OnPresent);
-    LogInfo("PRESENT_OK", "Registered EXP HUD Present overlay callback.");
+
+    YsXUiHudLayerDesc layer{};
+    layer.struct_size = sizeof(layer);
+    layer.mod_id      = api->mod_id;
+    layer.z_order     = 100;
+    layer.on_render   = &OnRenderHudLayer;
+    layer.user_data   = nullptr;
+    g_hud_layer_id = g_ui->register_hud_layer(&layer);
+    if (!g_hud_layer_id) {
+        RemoveHook();
+        LogWarn("LAYER_FAIL", "Failed to register EXP HUD layer with core_ui.");
+        return 0;
+    }
+
+    LogInfo("UI_SVC_OK", "Registered EXP HUD layer via core_ui (ysx.ui v1).");
     return 1;
 }
 
@@ -972,10 +717,16 @@ extern "C" __declspec(dllexport) void YsXMod_OnToggle(int enabled) {
 }
 
 extern "C" __declspec(dllexport) void YsXMod_Shutdown(void) {
-    if (g_api && g_api->api_version >= 2 && g_api->register_present_callback) {
-        g_api->register_present_callback(g_api->mod_id, nullptr);
+    if (g_ui) {
+        if (g_hud_layer_id && g_ui->unregister_hud_layer) {
+            g_ui->unregister_hud_layer(g_hud_layer_id);
+            g_hud_layer_id = 0;
+        }
+        if (g_surface && g_ui->destroy_surface) {
+            g_ui->destroy_surface(g_surface);
+            g_surface = nullptr;
+        }
     }
     RemoveHook();
-    ReleaseRenderRes();
     LogInfo("SHUTDOWN", "EXP HUD plugin shut down cleanly.");
 }

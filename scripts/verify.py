@@ -8,10 +8,27 @@ Modes:
 """
 
 import argparse
+import re
+from collections import Counter
 import hashlib
 import struct
 import sys
 from pathlib import Path
+
+def latest_session(text, marker):
+    at = text.rfind(marker)
+    return text[text.rfind("\n", 0, at)+1:] if at >= 0 else ""
+
+
+def core_initializations(text):
+    current = latest_session(text, "[MODMGR] [CORE_INIT]")
+    return Counter(re.findall(r"\[PLUGIN\] \[(?:EARLY_)?INIT_OK\] ([\w-]+_core)\\plugin\.dll initialized\b", current))
+
+
+def service_records(text):
+    current = latest_session(text, "[MODMGR] [CORE_INIT]")
+    return re.findall(r"\[MODMGR\] \[CORE_SERVICE\] (ysx\.\w+) owner=([\w-]+) version=(\d+)\b", current)
+
 
 EXPECTED_WINMM_EXPORTS = {
     "timeGetTime", "timeBeginPeriod", "timeEndPeriod", "timeGetDevCaps",
@@ -154,6 +171,8 @@ def main() -> int:
 
     game_root = args.game_dir
     mods_root = game_root / "YsX PN Mod" / "mods"
+    cores = [mods_root.parent / "core_mod" / (name + "_core") / "plugin.dll"
+             for name in ("character","content","lang","world","ui","save","system")]
     logs_root = game_root / "YsX PN Mod" / "logs"
     tr = TestRunner()
 
@@ -179,6 +198,15 @@ def main() -> int:
                  "mod_manager\\plugin.dll omits legacy unversioned YsXCore_Bootstrap",
                  "clean v1.6 ABI v1 baseline")
 
+    for dll in cores:
+        tr.check(dll.is_file() and "YsXMod_Init" in parse_pe_imports_exports(dll)[0],
+                 f"{dll.parent.name} service entry")
+        if args.build_dir:
+            key = dll.parent.name
+            folder = key if key == "save_core" else "core_" + key[:-5]
+            built = args.build_dir / "plugins" / folder / "plugin.dll"
+            tr.check(built.is_file() and dll.is_file() and sha256_file(built) == sha256_file(dll),
+                     f"{key} SHA-256 matches build")
     if args.build_dir:
         b_winmm = args.build_dir / "winmm.dll"
         b_mgr = args.build_dir / "plugins" / "mod_manager" / "plugin.dll"
@@ -214,6 +242,7 @@ def main() -> int:
         boot_log = logs_root / "bootstrap.log"
         if boot_log.is_file():
             btext = boot_log.read_text(encoding="utf-8", errors="replace")
+            btext = latest_session(btext, "[BOOT_BEGIN]")
             bwarns = [ln for ln in btext.splitlines() if "[WARN]" in ln or "[ERROR]" in ln]
             tr.check(len(bwarns) == 0, "bootstrap.log has 0 WARN / 0 ERROR", f"issues={len(bwarns)}")
             tr.check("[BOOT_BEGIN]" in btext and "[CORE_READY] Result=SUCCESS" in btext,
@@ -221,7 +250,31 @@ def main() -> int:
 
         chs_log = logs_root / "chs_mod.log"
         if chs_log.is_file():
+            log_mtime = chs_log.stat().st_mtime
+            for rel_dll in (
+                mods_root / "mod_manager" / "plugin.dll",
+                *cores,
+            ):
+                if rel_dll.is_file():
+                    tr.check(
+                        log_mtime >= rel_dll.stat().st_mtime - 1.0,
+                        f"chs_mod.log is newer than {rel_dll.parent.name}\\plugin.dll",
+                        "launch game once after rebuild to refresh log",
+                    )
             ltext = chs_log.read_text(encoding="utf-8", errors="replace")
+            ltext = latest_session(ltext, "[MODMGR] [CORE_INIT]")
+            counts = core_initializations(ltext)
+            records = service_records(ltext)
+            for core in cores:
+                key = core.parent.name
+                service = "ysx." + key[:-5]
+                version = "2" if key == "world_core" else "1"
+                matching = [(owner, ver) for name,owner,ver in records if name == service]
+                tr.check(matching == [(key, version)], f"{service} v{version} provided once by {key}",
+                         f"observed={matching}")
+                tr.check(counts[key] == 1, f"Latest session initialized {key} once", f"count={counts[key]}")
+            tr.check(bool(re.search(r"\[PLUGINS_READY\] Summary: .*Failed=0\b", ltext)),
+                     "Latest plugin summary reports no initialization failure")
             warns = [ln for ln in ltext.splitlines() if "[WARN]" in ln]
             errs = [ln for ln in ltext.splitlines() if "[ERROR]" in ln]
             tr.check(len(warns) == 0 and len(errs) == 0, "chs_mod.log has 0 WARN / 0 ERROR",
@@ -230,7 +283,7 @@ def main() -> int:
             tr.check("[MODMGR] [PLUGINS_READY] Summary:" in ltext, "Log confirms PLUGINS_READY summary")
             tr.check("[MODMGR] [PRESENT_HOOK]" in ltext, "Log confirms DX11 Present hook active")
         else:
-            tr.warn("chs_mod.log not found (launch game once to generate)")
+            tr.check(False, "Latest session evidence missing", "No chs_mod.log")
 
     print(f"\n=== Summary: {tr.passed} passed, {tr.failed} failed, {tr.warnings} warning(s) ===")
     return 0 if tr.failed == 0 else 1

@@ -2,14 +2,20 @@
 #define NOMINMAX
 #endif
 #include "chs_mod_core.h"
+#include "photo_input.h"
 #include "ysx_core_abi.h"
 #include "ysx_mod_plugin.h"
+#include "ysx_ui_service.h"
+#include "ysx_system_service.h"
+#include "ysx_world_service.h"
+#include "ysx_registration.h"
 #include "ysx_overlay_quad.h"
 
 #include <windows.h>
 #include <shellapi.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <dxgi1_2.h>
 #include <d3dcompiler.h>
 
 #include <algorithm>
@@ -21,6 +27,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace chs_mod {
@@ -67,7 +74,9 @@ struct ModEntry {
     bool requires_vfs = false;
     bool requires_overlay = false;
     bool is_core = false;
+    bool is_service = false;
     bool locked = false;
+    std::string save_uuid,package_version,author;
     std::string min_host_version;
     std::vector<std::string> requires_ids;
     bool has_plugin_dll = false;
@@ -80,6 +89,26 @@ struct ModEntry {
     std::wstring status_reason;
     int conflict_count = 0;
 };
+
+struct CoreSpec { const char *id, *legacy, *service; };
+constexpr CoreSpec kCores[] = {
+    {"character_core","core_character","ysx.character"},
+    {"content_core","core_content","ysx.content"},
+    {"world_core","core_world","ysx.world"},
+    {"lang_core","core_lang","ysx.lang"},
+    {"ui_core","core_ui","ysx.ui"},
+    {"save_core","save_core","ysx.save"},
+    {"system_core","core_system","ysx.system"}
+};
+const CoreSpec* CoreFor(const std::string& id) {
+    for (const auto& c : kCores)
+        if (!_stricmp(id.c_str(), c.id) || !_stricmp(id.c_str(), c.legacy)) return &c;
+    return nullptr;
+}
+std::string ModRelDir(const std::string& id) {
+    if (auto c = CoreFor(id)) return std::string("YsX PN Mod\\core_mod\\") + c->id + "\\";
+    return "YsX PN Mod\\mods\\" + id + "\\";
+}
 
 bool IsModSessionEffective(const ModEntry& m) {
     if (m.is_core) return true;
@@ -111,13 +140,14 @@ std::mutex g_vfs_snap_mtx;
 std::shared_ptr<const VfsIndexMap> g_vfs_index_snap;
 std::atomic<int> g_vfs_index_count{0};
 bool g_session_locked_inited = false;
-bool g_startup_plugins_loaded = false;
+std::atomic<bool> g_startup_plugins_loaded{false};
 std::unordered_map<std::string, bool> g_session_restart_only_enabled;
 std::atomic<bool> g_mods_inited{false};
 std::atomic<int> g_last_boot_result{YSX_CORE_BOOT_SUCCESS};
 std::once_flag g_early_plugins_once;
 HANDLE g_early_done_evt = nullptr;
 std::atomic<bool> g_panel_open{false};
+PhotoInput g_photo_input;
 std::atomic<bool> g_overlay_dirty{true};
 std::atomic<bool> g_needs_restart_note{false};
 std::atomic<bool> g_bootstrap_failed{false};
@@ -140,9 +170,14 @@ struct LoadedPlugin {
     bool initialized = false;
     bool desired_enabled = false;
     bool delivered_enabled = false;
+    bool in_flight = false;
+    bool in_flight_enabled = false;
+    uint64_t instance_id = 0;
     uint64_t desired_gen = 0;
     uint64_t delivered_gen = 0;
 };
+
+std::atomic<uint64_t> g_next_plugin_instance_id{1};
 
 struct ModRuntimeRecord {
     bool initialized = false;
@@ -155,10 +190,16 @@ struct ModRuntimeRecord {
     std::wstring fail_reason;
 };
 
+struct PresentCallbackEntry {
+    std::string mod_id;
+    bool active = true;
+    YsXMod_Present_Fn cb = nullptr;
+};
+
 std::unordered_map<std::string, std::unique_ptr<LoadedPlugin>> g_plugins;
 std::unordered_map<std::string, ModRuntimeRecord> g_mod_runtime;
 std::mutex g_present_cb_mtx;
-std::vector<std::pair<std::string, YsXMod_Present_Fn>> g_present_cbs;
+std::vector<PresentCallbackEntry> g_present_cbs;
 std::atomic<int> g_present_cb_count{0};
 
 std::mutex g_vfs_cb_mtx;
@@ -199,13 +240,19 @@ void Host_LogError(const char* module, const char* code, const char* msg, int po
 void Host_RegisterPresentCallback(const char* mod_id, YsXMod_Present_Fn cb) {
     if (!mod_id || !mod_id[0]) return;
     const std::string key = ToLowerAscii(mod_id);
+    bool active = true;
+    {
+        std::lock_guard<std::mutex> vlock(g_vfs_cb_mtx);
+        auto ait = g_mod_active_for_vfs.find(key);
+        if (ait != g_mod_active_for_vfs.end()) active = ait->second;
+    }
     std::lock_guard<std::mutex> lock(g_present_cb_mtx);
     for (auto it = g_present_cbs.begin(); it != g_present_cbs.end(); ) {
-        if (it->first == key) it = g_present_cbs.erase(it);
+        if (it->mod_id == key) it = g_present_cbs.erase(it);
         else ++it;
     }
     if (cb) {
-        g_present_cbs.emplace_back(key, cb);
+        g_present_cbs.push_back(PresentCallbackEntry{key, active, cb});
     }
     g_present_cb_count.store(static_cast<int>(g_present_cbs.size()), std::memory_order_release);
 }
@@ -235,6 +282,9 @@ void Host_RegisterVfsResolver(const char* mod_id, YsXMod_VfsResolve_Fn cb) {
     g_vfs_cb_count.store(static_cast<int>(g_vfs_cbs.size()), std::memory_order_release);
 }
 
+const void* Host_GetService(const char* service_name, uint32_t min_version, uint32_t* out_version);
+const YsXUiServiceV1* GetValidatedUiServiceV1();
+
 uint32_t BuildHostCapFlags() {
     uint32_t flags = 0;
     if (g_host_caps.vfs_available) flags |= YSX_HOST_CAP_VFS;
@@ -249,11 +299,477 @@ uint32_t BuildHostCapFlags() {
     if (g_host_caps.return_to_title_available) flags |= YSX_HOST_CAP_RETURN_TO_TITLE;
     if (g_host_caps.qpc_hook_available) flags |= YSX_HOST_CAP_QPC_HOOK;
     if (g_host_caps.raw_input_hook_available) flags |= YSX_HOST_CAP_RAWINPUT_HOOK;
+    if (g_host_caps.lang_registry_available) flags |= YSX_HOST_CAP_LANG_REGISTRY;
+    flags |= YSX_HOST_CAP_SERVICE_REGISTRY;
+    if (const auto* ui = GetValidatedUiServiceV1()) {
+        if (ui->is_mod_item_tab_available && ui->is_mod_item_tab_available()) {
+            flags |= YSX_HOST_CAP_MOD_ITEM_TAB;
+        }
+    }
     return flags;
+}
+
+struct RegisteredService {
+    std::string mod_id;
+    std::string name;
+    uint32_t version = 0;
+    const void* iface_ptr = nullptr;
+};
+
+std::mutex g_services_mtx;
+std::vector<RegisteredService> g_services;
+
+int Host_RegisterService(const char* mod_id, const char* service_name, uint32_t version, const void* iface_ptr) {
+    if (!mod_id || !mod_id[0] || !service_name || !service_name[0] || version == 0 || !iface_ptr) {
+        return 0;
+    }
+    std::string conflict_owner;
+    {
+        std::lock_guard<std::mutex> lk(g_services_mtx);
+        for (auto& svc : g_services) {
+            if (_stricmp(svc.name.c_str(), service_name) == 0) {
+                if (_stricmp(svc.mod_id.c_str(), mod_id) != 0) {
+                    conflict_owner = svc.mod_id;
+                    break;
+                }
+                svc.version = version;
+                svc.iface_ptr = iface_ptr;
+                return 1;
+            }
+        }
+        if (conflict_owner.empty()) {
+            g_services.push_back(RegisteredService{mod_id, service_name, version, iface_ptr});
+            return 1;
+        }
+    }
+    LogWarn("MODMGR", "SVC_CONFLICT",
+            std::string("Rejected service '") + service_name + "' registration by '" + mod_id +
+            "': already owned by '" + conflict_owner + "'");
+    return 0;
+}
+
+struct ClaimedCodePatch {
+    std::string mod_id;
+    std::string tag;
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+};
+
+std::mutex g_code_patches_mtx;
+std::vector<ClaimedCodePatch> g_code_patches;
+
+int Host_ClaimCodePatch(const char* mod_id, uintptr_t address, size_t length, const char* tag) {
+    if (!mod_id || !mod_id[0] || address == 0 || length == 0) return 0;
+    const uintptr_t end = address + length;
+    if (end <= address) return 0;
+    std::string conflict_owner;
+    std::string conflict_tag;
+    uintptr_t conflict_start = 0;
+    uintptr_t conflict_end = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_code_patches_mtx);
+        for (const auto& cp : g_code_patches) {
+            const bool overlaps = (address < cp.end && end > cp.start);
+            if (!overlaps) continue;
+            if (_stricmp(cp.mod_id.c_str(), mod_id) == 0) {
+                if (cp.start == address && cp.end == end) return 1;
+                continue;
+            }
+            conflict_owner = cp.mod_id;
+            conflict_tag = cp.tag;
+            conflict_start = cp.start;
+            conflict_end = cp.end;
+            break;
+        }
+        if (conflict_owner.empty()) {
+            g_code_patches.push_back(ClaimedCodePatch{mod_id, tag ? tag : "", address, end});
+            return 1;
+        }
+    }
+    char buf[256]{};
+    std::snprintf(buf, sizeof(buf),
+                  "Rejected code patch [0x%llX..0x%llX) (%s) by '%s': overlaps [0x%llX..0x%llX) (%s) owned by '%s'.",
+                  static_cast<unsigned long long>(address), static_cast<unsigned long long>(end),
+                  tag ? tag : "unnamed", mod_id,
+                  static_cast<unsigned long long>(conflict_start), static_cast<unsigned long long>(conflict_end),
+                  conflict_tag.c_str(), conflict_owner.c_str());
+    LogWarn("MODMGR", "PATCH_CONFLICT", buf);
+    return 0;
+}
+
+void Host_ReleaseCodePatchesByMod(const char* mod_id) {
+    if (!mod_id || !mod_id[0]) return;
+    std::lock_guard<std::mutex> lk(g_code_patches_mtx);
+    g_code_patches.erase(
+        std::remove_if(g_code_patches.begin(), g_code_patches.end(),
+                       [mod_id](const ClaimedCodePatch& cp) { return _stricmp(cp.mod_id.c_str(), mod_id) == 0; }),
+        g_code_patches.end());
+}
+
+struct RegisteredHotkey {
+    uint32_t id = 0;
+    std::string mod_id;
+    uint32_t vk_code = 0;
+    uint32_t modifiers = 0;
+    YsXMod_Hotkey_Fn callback = nullptr;
+    void* user_data = nullptr;
+};
+
+std::mutex g_hotkeys_mtx;
+std::vector<RegisteredHotkey> g_hotkeys;
+uint32_t g_next_hotkey_id = 1;
+
+uint32_t Host_RegisterHotkey(const char* mod_id, uint32_t vk_code, uint32_t modifiers,
+                             YsXMod_Hotkey_Fn callback, void* user_data) {
+    if (!mod_id || !mod_id[0] || vk_code == 0 || !callback) return 0;
+    const uint32_t norm_mods = modifiers & (YSX_MOD_KEY_CTRL | YSX_MOD_KEY_ALT | YSX_MOD_KEY_SHIFT);
+    if (vk_code == VK_F8 && norm_mods == YSX_MOD_KEY_NONE) {
+        LogWarn("MODMGR", "HOTKEY_CONFLICT",
+                std::string("Rejected hotkey VK_F8 registration by '") + mod_id + "': reserved by Core MOD Manager.");
+        return 0;
+    }
+    std::string conflict_owner;
+    uint32_t assigned = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_hotkeys_mtx);
+        for (const auto& hk : g_hotkeys) {
+            if (hk.vk_code == vk_code && hk.modifiers == norm_mods) {
+                conflict_owner = hk.mod_id;
+                break;
+            }
+        }
+        if (conflict_owner.empty()) {
+            assigned = g_next_hotkey_id++;
+            g_hotkeys.push_back(RegisteredHotkey{assigned, mod_id, vk_code, norm_mods, callback, user_data});
+            return assigned;
+        }
+    }
+    char buf[192]{};
+    std::snprintf(buf, sizeof(buf),
+                  "Rejected hotkey vk=0x%X mods=0x%X registration by '%s': already owned by '%s'.",
+                  vk_code, norm_mods, mod_id, conflict_owner.c_str());
+    LogWarn("MODMGR", "HOTKEY_CONFLICT", buf);
+    return 0;
+}
+
+int Host_UnregisterHotkey(uint32_t hotkey_id) {
+    if (hotkey_id == 0) return 0;
+    std::lock_guard<std::mutex> lk(g_hotkeys_mtx);
+    const auto old_sz = g_hotkeys.size();
+    g_hotkeys.erase(
+        std::remove_if(g_hotkeys.begin(), g_hotkeys.end(),
+                       [hotkey_id](const RegisteredHotkey& hk) { return hk.id == hotkey_id; }),
+        g_hotkeys.end());
+    return (g_hotkeys.size() != old_sz) ? 1 : 0;
+}
+
+void Host_UnregisterHotkeysByMod(const char* mod_id) {
+    if (!mod_id || !mod_id[0]) return;
+    std::lock_guard<std::mutex> lk(g_hotkeys_mtx);
+    g_hotkeys.erase(
+        std::remove_if(g_hotkeys.begin(), g_hotkeys.end(),
+                       [mod_id](const RegisteredHotkey& hk) { return _stricmp(hk.mod_id.c_str(), mod_id) == 0; }),
+        g_hotkeys.end());
+}
+
+bool DispatchRegisteredHotkey(uint32_t vk_code) {
+    uint32_t mods = YSX_MOD_KEY_NONE;
+    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= YSX_MOD_KEY_CTRL;
+    if (GetKeyState(VK_MENU) & 0x8000)    mods |= YSX_MOD_KEY_ALT;
+    if (GetKeyState(VK_SHIFT) & 0x8000)   mods |= YSX_MOD_KEY_SHIFT;
+    YsXMod_Hotkey_Fn cb = nullptr;
+    void* ud = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_hotkeys_mtx);
+        for (const auto& hk : g_hotkeys) {
+            if (hk.vk_code == vk_code && hk.modifiers == mods) {
+                cb = hk.callback;
+                ud = hk.user_data;
+                break;
+            }
+        }
+    }
+    if (!cb) return false;
+    cb(vk_code, mods, ud);
+    return true;
+}
+
+const void* Host_GetService(const char* service_name, uint32_t min_version, uint32_t* out_version) {
+    if (!service_name || !service_name[0]) return nullptr;
+    std::string owner_key;
+    const void* ptr = nullptr;
+    uint32_t ver = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_services_mtx);
+        for (const auto& svc : g_services) {
+            if (_stricmp(svc.name.c_str(), service_name) == 0 && svc.version >= min_version) {
+                owner_key = ToLowerAscii(svc.mod_id);
+                ptr = svc.iface_ptr;
+                ver = svc.version;
+                break;
+            }
+        }
+    }
+    if (!ptr) return nullptr;
+    if (!IsCoreModId(owner_key)) {
+        std::lock_guard<std::mutex> vlock(g_vfs_cb_mtx);
+        auto ait = g_mod_active_for_vfs.find(owner_key);
+        if (ait == g_mod_active_for_vfs.end() || !ait->second) {
+            return nullptr;
+        }
+    }
+    if (out_version) *out_version = ver;
+    return ptr;
+}
+
+void Host_UnregisterServicesByMod(const char* mod_id) {
+    if (!mod_id || !mod_id[0]) return;
+    std::lock_guard<std::mutex> lk(g_services_mtx);
+    g_services.erase(
+        std::remove_if(g_services.begin(), g_services.end(),
+                       [mod_id](const RegisteredService& s) { return _stricmp(s.mod_id.c_str(), mod_id) == 0; }),
+        g_services.end());
+}
+
+uint64_t Host_GetEffectiveModsRevision();
+
+// Only committed rows may be enumerated. g_mods can already contain the next
+// state while revocation callbacks run outside g_mods_mtx.
+struct EffectiveModRow {
+    std::string id;
+    std::string dir;
+    int32_t priority;
+    int is_service;
+    int index_override;
+    std::string provides_lang;
+};
+std::vector<EffectiveModRow> g_committed_effective_mods;
+unsigned g_cleanup_depth = 0; // guarded by g_mods_mtx
+bool g_pending_effective_bump = false;
+
+void CaptureEffectiveModsLocked() {
+    const std::string exe_root = GetExeDir();
+    std::vector<EffectiveModRow> items;
+    items.reserve(g_mods.size());
+    for (const auto& m : g_mods) {
+        if (!IsModSessionEffective(m)) continue;
+        items.push_back(EffectiveModRow{
+            m.id,
+            exe_root + ModRelDir(m.id),
+            static_cast<int32_t>(m.priority),
+            m.is_service ? 1 : 0,
+            m.index_override ? 1 : 0,
+            m.provides_lang
+        });
+    }
+    std::sort(items.begin(), items.end(), [](const EffectiveModRow& a, const EffectiveModRow& b) {
+        if (a.priority != b.priority) return a.priority > b.priority;
+        return _stricmp(a.id.c_str(), b.id.c_str()) < 0;
+    });
+    g_committed_effective_mods.swap(items);
+}
+
+void Host_VisitSavePackages(YsXPackageVisitor visitor,void* user) {
+    if (!visitor) return;
+    std::vector<ModEntry> mods;
+    {
+        std::lock_guard<std::mutex> lk(g_mods_mtx);
+        mods=g_mods;
+    }
+    for(const auto& m:mods) {
+        if(m.is_core || m.removed_pending_restart) continue;
+        auto label=WideToUtf8(m.display_name);
+        auto dir=GetExeDir()+ModRelDir(m.id);
+        int state=m.plugin_failed?YSX_FAILED:IsModSessionEffective(m)?YSX_ACTIVE:
+            !m.enabled?YSX_DISABLED:m.blocked?YSX_BLOCKED:YSX_RESTART;
+        YsXSavePackage row{m.id.c_str(),m.save_uuid.c_str(),label.c_str(),m.package_version.c_str(),
+            m.author.c_str(),dir.c_str(),state};
+        visitor(&row,user);
+    }
+}
+ResolvedLang ResolveUiLang(const std::vector<ModEntry>& mods_copy);
+int Host_ConfirmSaveLoad(const char* report,int blocked) {
+    std::vector<ModEntry> mods_copy;
+    {
+        std::lock_guard<std::mutex> lk(g_mods_mtx);
+        mods_copy = g_mods;
+    }
+    const ResolvedLang lang = ResolveUiLang(mods_copy);
+    auto text=Utf8ToWide(report);
+    if (lang == ResolvedLang::En) {
+        text += blocked ? L"\nCannot load this save. Restore the required content and try again."
+                        : L"\nContinuing will preserve missing-package data in this save. Continue?";
+        text += L"\nPress Ctrl+C to copy this report.";
+    } else if (lang == ResolvedLang::Ja) {
+        text += blocked ? L"\nこのセーブを読み込めません。必要なMODを復元してから再試行してください。"
+                        : L"\n続行すると不足MODのデータは保持されたまま読み込まれます。続行しますか？";
+        text += L"\nCtrl+C でメッセージをコピーできます。";
+    } else {
+        text += blocked ? L"\n无法读取此存档。请恢复所需内容后再试。"
+                        : L"\n继续读取将保留缺失包的数据。是否继续？";
+        text += L"\n按 Ctrl+C 可复制提示。";
+    }
+    const wchar_t* title = (lang == ResolvedLang::En) ? L"MOD Manager · Save Check"
+                         : (lang == ResolvedLang::Ja) ? L"MODマネージャー · セーブ確認"
+                         : L"MOD 管理器 · 存档检查";
+    const auto result=MessageBoxW(GetActiveWindow(),text.c_str(),title,
+        MB_SETFOREGROUND | (blocked?MB_OK|MB_ICONERROR:MB_YESNO|MB_ICONWARNING|MB_DEFBUTTON2));
+    return !blocked && result==IDYES;
+}
+
+uint64_t Host_EnumerateEffectiveModsSnapshot(YsXMod_EnumMod_Fn cb, void* user_data) {
+    std::vector<EffectiveModRow> items;
+    uint64_t snap_rev;
+    {
+        std::lock_guard<std::mutex> lk(g_mods_mtx);
+        snap_rev = Host_GetEffectiveModsRevision();
+        items = g_committed_effective_mods;
+    }
+    if (cb) {
+        for (const auto& it : items) {
+            YsXEffectiveModInfo info{};
+            info.struct_size = sizeof(YsXEffectiveModInfo);
+            info.mod_id = it.id.c_str();
+            info.mod_dir = it.dir.c_str();
+            info.priority = it.priority;
+            info.is_service = it.is_service;
+            info.index_override = it.index_override;
+            info.provides_lang = it.provides_lang.c_str();
+            cb(&info, user_data);
+        }
+    }
+    return snap_rev;
+}
+
+int Host_EnumerateEffectiveMods(YsXMod_EnumMod_Fn cb, void* user_data) {
+    if (!cb) return 0;
+    int count = 0;
+    struct Wrap { YsXMod_EnumMod_Fn cb; void* ud; int* cnt; } w{cb, user_data, &count};
+    Host_EnumerateEffectiveModsSnapshot([](const YsXEffectiveModInfo* info, void* ud) {
+        auto* p = static_cast<Wrap*>(ud);
+        ++(*p->cnt);
+        p->cb(info, p->ud);
+    }, &w);
+    return count;
 }
 
 uint32_t Host_GetCapFlags() {
     return BuildHostCapFlags();
+}
+
+int32_t Host_RegisterCustomLanguage(const YsXCustomLanguageDesc* desc) {
+    return RegisterCustomLanguage(desc);
+}
+
+int32_t Host_GetActiveGameLanguage() {
+    return GetActiveGameLanguage();
+}
+
+int Host_GetActiveLanguageProvider(char* out_mod_id, size_t out_cap) {
+    return GetActiveGameLanguageProvider(out_mod_id, out_cap);
+}
+
+// Validated service ABI helpers (check struct_size, version, and required entry points).
+const YsXUiServiceV1* GetValidatedUiServiceV1() {
+    uint32_t ver = 0;
+    const auto* ui = static_cast<const YsXUiServiceV1*>(Host_GetService(YSX_UI_SERVICE_NAME, 1u, &ver));
+    if (!ui || ver < 1u || ui->version < 1u || ui->struct_size < sizeof(YsXUiServiceV1)) {
+        return nullptr;
+    }
+    return ui;
+}
+
+const YsXWorldServiceV1* GetValidatedWorldServiceV1() {
+    uint32_t ver = 0;
+    const auto* world = static_cast<const YsXWorldServiceV1*>(Host_GetService(YSX_WORLD_SERVICE_NAME, 1u, &ver));
+    if (!world || ver < 1u || world->version < 1u || world->struct_size < sizeof(YsXWorldServiceV1)) {
+        return nullptr;
+    }
+    return world;
+}
+
+// API v11: effective MOD set revision and lock-free-dispatch change callbacks.
+struct EffectiveModsChangedEntry {
+    std::string mod_id;
+    YsXEffectiveModsChangedFn fn = nullptr;
+};
+
+std::atomic<uint64_t> g_effective_mods_rev{1};
+std::mutex g_eff_mods_cb_mtx;
+std::vector<EffectiveModsChangedEntry> g_eff_mods_cbs;
+
+uint64_t Host_GetEffectiveModsRevision() {
+    return g_effective_mods_rev.load(std::memory_order_acquire);
+}
+
+void Host_RegisterEffectiveModsChangedCallback(const char* mod_id, YsXEffectiveModsChangedFn cb) {
+    if (!mod_id || !mod_id[0]) return;
+    const std::string key = ToLowerAscii(mod_id);
+    std::lock_guard<std::mutex> lk(g_eff_mods_cb_mtx);
+    g_eff_mods_cbs.erase(
+        std::remove_if(g_eff_mods_cbs.begin(), g_eff_mods_cbs.end(),
+                       [&key](const EffectiveModsChangedEntry& e) { return e.mod_id == key; }),
+        g_eff_mods_cbs.end());
+    if (cb) {
+        g_eff_mods_cbs.push_back(EffectiveModsChangedEntry{key, cb});
+    }
+}
+
+void NotifyEffectiveModsChanged() {
+    const uint64_t rev = g_effective_mods_rev.load(std::memory_order_acquire);
+    std::vector<YsXEffectiveModsChangedFn> fns;
+    {
+        std::lock_guard<std::mutex> lk(g_eff_mods_cb_mtx);
+        fns.reserve(g_eff_mods_cbs.size());
+        for (const auto& e : g_eff_mods_cbs) {
+            if (e.fn) fns.push_back(e.fn);
+        }
+    }
+    for (auto fn : fns) {
+        fn(rev);
+    }
+}
+
+// API v8 forwarding wrappers: transparently delegate to core_ui ("ysx.ui" v1) when loaded.
+uint32_t Host_RegisterModItem(const YsXModItemDesc* desc) {
+    const auto* ui = GetValidatedUiServiceV1();
+    return (ui && ui->register_mod_item) ? ui->register_mod_item(desc) : 0u;
+}
+
+int Host_UpdateModItem(uint32_t item_id, const YsXModItemDesc* desc) {
+    const auto* ui = GetValidatedUiServiceV1();
+    return (ui && ui->update_mod_item) ? ui->update_mod_item(item_id, desc) : 0;
+}
+
+int Host_UnregisterModItem(uint32_t item_id) {
+    const auto* ui = GetValidatedUiServiceV1();
+    return (ui && ui->unregister_mod_item) ? ui->unregister_mod_item(item_id) : 0;
+}
+
+void Host_UnregisterModItemsByMod(const char* mod_id) {
+    const auto* ui = GetValidatedUiServiceV1();
+    if (ui && ui->unregister_mod_items_by_mod) ui->unregister_mod_items_by_mod(mod_id);
+}
+
+void CleanupModHostResources(const char* mod_id) {
+    if (!mod_id || !mod_id[0]) return;
+    Host_RegisterPresentCallback(mod_id, nullptr);
+    Host_RegisterVfsResolver(mod_id, nullptr);
+    Host_RegisterEffectiveModsChangedCallback(mod_id, nullptr);
+    // Clean up UI / World registrations BEFORE unregistering services owned by mod_id
+    // so self-cleanup of core_ui or core_world can still resolve its own service interface.
+    if (const auto* ui = GetValidatedUiServiceV1()) {
+        if (ui->unregister_mod_items_by_mod) ui->unregister_mod_items_by_mod(mod_id);
+        if (ui->unregister_hud_layers_by_mod) ui->unregister_hud_layers_by_mod(mod_id);
+    }
+    if (const auto* world = GetValidatedWorldServiceV1()) {
+        if (world->unregister_by_mod) {
+            world->unregister_by_mod(mod_id);
+        }
+    }
+    Host_UnregisterServicesByMod(mod_id);
+    Host_UnregisterHotkeysByMod(mod_id);
+    Host_ReleaseCodePatchesByMod(mod_id);
 }
 
 void ReconcileRuntimeStateIfNeeded();
@@ -267,9 +783,16 @@ enum class ReconcileState : int {
 
 std::mutex g_reconcile_sched_mtx;
 ReconcileState g_reconcile_state = ReconcileState::Idle;
+bool g_reconcile_thread_active = false;
+std::atomic<uint64_t> g_dep_gen{1};
+std::atomic<uint64_t> g_dep_reconciled_gen{1};
 
 DWORD WINAPI ReconcileFallbackThread(LPVOID) {
     Sleep(50);
+    {
+        std::lock_guard<std::mutex> lk(g_reconcile_sched_mtx);
+        g_reconcile_thread_active = false;
+    }
     ReconcileRuntimeStateIfNeeded();
     return 0;
 }
@@ -280,7 +803,15 @@ void RequestRuntimeReconcile(bool spawn_fallback_thread) {
         std::lock_guard<std::mutex> lk(g_reconcile_sched_mtx);
         if (g_reconcile_state == ReconcileState::Idle) {
             g_reconcile_state = ReconcileState::Scheduled;
-            need_spawn = spawn_fallback_thread;
+            if (spawn_fallback_thread && !g_reconcile_thread_active) {
+                g_reconcile_thread_active = true;
+                need_spawn = true;
+            }
+        } else if (g_reconcile_state == ReconcileState::Scheduled) {
+            if (spawn_fallback_thread && !g_reconcile_thread_active) {
+                g_reconcile_thread_active = true;
+                need_spawn = true;
+            }
         } else if (g_reconcile_state == ReconcileState::Running) {
             g_reconcile_state = ReconcileState::RunningPending;
         }
@@ -290,7 +821,11 @@ void RequestRuntimeReconcile(bool spawn_fallback_thread) {
         if (th) {
             CloseHandle(th);
         } else {
-            // Keep ReconcileState::Scheduled so Present thread or the next event still drains it.
+            {
+                std::lock_guard<std::mutex> lk(g_reconcile_sched_mtx);
+                g_reconcile_thread_active = false;
+            }
+            // Keep ReconcileState::Scheduled so Present thread or the next request can retry spawning.
             char buf[128]{};
             std::snprintf(buf, sizeof(buf),
                           "Failed to spawn fallback reconcile thread (err=%lu); reconcile remains scheduled.",
@@ -344,6 +879,7 @@ void Host_ReportStatus(const char* mod_id, int status, const char* reason_utf8) 
                 }
             }
             revoke_cbs = true;
+            g_dep_gen.fetch_add(1, std::memory_order_release);
             LogWarn("PLUGIN", "STATUS_FAILED",
                     std::string(mod_id) + " reported failed status: " + (reason_utf8 ? reason_utf8 : ""));
         } else if (status == YSX_MOD_STATUS_OK) {
@@ -361,22 +897,73 @@ void Host_ReportStatus(const char* mod_id, int status, const char* reason_utf8) 
         }
     }
     if (revoke_cbs) {
-        Host_RegisterPresentCallback(mod_id, nullptr);
-        Host_RegisterVfsResolver(mod_id, nullptr);
-        RequestRuntimeReconcile(true);
+        CleanupModHostResources(mod_id);
+        if (g_startup_plugins_loaded.load(std::memory_order_acquire)) {
+            RequestRuntimeReconcile(true);
+        }
     }
     g_overlay_dirty.store(true);
 }
 
-void SyncVfsResolverStatesLocked() {
-    std::lock_guard<std::mutex> vlock(g_vfs_cb_mtx);
-    g_mod_priorities.clear();
-    g_mod_active_for_vfs.clear();
+std::string g_last_effective_mods_sig;
+
+std::string BuildEffectiveModsSigLocked() {
+    std::vector<std::string> eff_rows;
+    eff_rows.reserve(g_mods.size());
     for (const auto& m : g_mods) {
-        const std::string key = ToLowerAscii(m.id);
-        g_mod_priorities[key] = m.priority;
-        g_mod_active_for_vfs[key] = IsModSessionEffective(m);
+        if (!IsModSessionEffective(m)) continue;
+        eff_rows.push_back(ToLowerAscii(m.id) + "|" + std::to_string(m.priority) + "|" +
+                           (m.is_service ? "1" : "0") + "|" + (m.index_override ? "1" : "0") + "|" +
+                           ToLowerAscii(m.provides_lang));
     }
+    std::sort(eff_rows.begin(), eff_rows.end());
+    std::string sig;
+    for (const auto& r : eff_rows) {
+        sig += r;
+        sig.push_back('\n');
+    }
+    return sig;
+}
+
+bool CommitEffectiveModsRevLocked(bool force_bump = false) {
+    // A panel rescan, live toggle and fallback reconciliation can overlap.
+    g_pending_effective_bump |= force_bump;
+    if (g_cleanup_depth != 0 ||
+        g_dep_gen.load(std::memory_order_acquire) != g_dep_reconciled_gen.load(std::memory_order_acquire)) {
+        return false;
+    }
+    force_bump = g_pending_effective_bump;
+    g_pending_effective_bump = false;
+    std::string sig = BuildEffectiveModsSigLocked();
+    if (force_bump || sig != g_last_effective_mods_sig) {
+        CaptureEffectiveModsLocked();
+        g_last_effective_mods_sig = std::move(sig);
+        g_effective_mods_rev.fetch_add(1, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+void SyncVfsResolverStatesLocked() {
+
+    {
+        std::lock_guard<std::mutex> vlock(g_vfs_cb_mtx);
+        g_mod_priorities.clear();
+        g_mod_active_for_vfs.clear();
+        for (const auto& m : g_mods) {
+            const std::string key = ToLowerAscii(m.id);
+            g_mod_priorities[key] = m.priority;
+            g_mod_active_for_vfs[key] = IsModSessionEffective(m);
+        }
+        {
+            std::lock_guard<std::mutex> plock(g_present_cb_mtx);
+            for (auto& pcb : g_present_cbs) {
+                auto ait = g_mod_active_for_vfs.find(pcb.mod_id);
+                pcb.active = (ait != g_mod_active_for_vfs.end()) ? ait->second : true;
+            }
+        }
+    }
+    std::lock_guard<std::mutex> vlock(g_vfs_cb_mtx);
     for (auto& cb : g_vfs_cbs) {
         const std::string key = ToLowerAscii(cb.mod_id);
         auto pit = g_mod_priorities.find(key);
@@ -390,6 +977,7 @@ void SyncVfsResolverStatesLocked() {
     });
     g_vfs_cbs_snap = std::make_shared<const VfsResolverVec>(g_vfs_cbs);
     g_vfs_cb_count.store(static_cast<int>(g_vfs_cbs.size()), std::memory_order_release);
+
 }
 
 void UpdateRestartNoteLocked() {
@@ -428,7 +1016,7 @@ bool FileExistsUtf8(const std::string& path) {
 bool LoadPluginUnlocked(const std::string& mod_id, const std::string& exe_dir, bool early_phase) {
     if (IsCoreModId(mod_id)) return false;
     const std::string key = ToLowerAscii(mod_id);
-    const std::string mod_rel_dir = "YsX PN Mod\\mods\\" + mod_id + "\\";
+    const std::string mod_rel_dir = ModRelDir(mod_id);
     const std::string mod_dir = exe_dir + mod_rel_dir;
     const std::string dll_path = mod_dir + "plugin.dll";
 
@@ -495,6 +1083,8 @@ bool LoadPluginUnlocked(const std::string& mod_id, const std::string& exe_dir, b
         }
         Host_RegisterPresentCallback(mod_id.c_str(), nullptr);
         Host_RegisterVfsResolver(mod_id.c_str(), nullptr);
+        Host_UnregisterModItemsByMod(mod_id.c_str());
+        Host_UnregisterServicesByMod(mod_id.c_str());
     };
 
     const std::wstring w_dll = Utf8ToWide(dll_path);
@@ -509,6 +1099,7 @@ bool LoadPluginUnlocked(const std::string& mod_id, const std::string& exe_dir, b
     }
 
     auto p = std::make_unique<LoadedPlugin>();
+    p->instance_id = g_next_plugin_instance_id.fetch_add(1, std::memory_order_relaxed);
     p->module = hm;
     p->id = mod_id;
     p->mod_dir = mod_dir;
@@ -538,23 +1129,60 @@ bool LoadPluginUnlocked(const std::string& mod_id, const std::string& exe_dir, b
     p->api.host_cap_flags = BuildHostCapFlags();
     p->api.report_status = &Host_ReportStatus;
     p->api.get_host_cap_flags = &Host_GetCapFlags;
+    p->api.register_custom_language = &Host_RegisterCustomLanguage;
+    p->api.get_active_game_language = &Host_GetActiveGameLanguage;
+    p->api.register_mod_item = &Host_RegisterModItem;
+    p->api.update_mod_item = &Host_UpdateModItem;
+    p->api.unregister_mod_item = &Host_UnregisterModItem;
+    p->api.unregister_mod_items_by_mod = &Host_UnregisterModItemsByMod;
+    p->api.register_service = &Host_RegisterService;
+    p->api.get_service = &Host_GetService;
+    p->api.unregister_services_by_mod = &Host_UnregisterServicesByMod;
+    p->api.enumerate_effective_mods = &Host_EnumerateEffectiveMods;
+    p->api.get_effective_mods_revision = &Host_GetEffectiveModsRevision;
+    p->api.register_effective_mods_changed_callback = &Host_RegisterEffectiveModsChangedCallback;
+    p->api.enumerate_effective_mods_snapshot = &Host_EnumerateEffectiveModsSnapshot;
+    p->api.get_active_language_provider = &Host_GetActiveLanguageProvider;
+    p->api.claim_code_patch = &Host_ClaimCodePatch;
+    p->api.release_code_patches_by_mod = &Host_ReleaseCodePatchesByMod;
+    p->api.register_hotkey = &Host_RegisterHotkey;
+    p->api.unregister_hotkey = &Host_UnregisterHotkey;
+    p->api.unregister_hotkeys_by_mod = &Host_UnregisterHotkeysByMod;
+    p->api.visit_save_packages = &Host_VisitSavePackages;
+    p->api.confirm_save_load = &Host_ConfirmSaveLoad;
+    if (p->id == "photo_mode") {
+        p->api.set_photo_capture = [](int on){ g_photo_input.set(on != 0); };
+        p->api.take_photo_command = []() -> uint32_t { return g_photo_input.take(); };
+        p->api.photo_panel_open = []() -> int { return g_panel_open.load(); };
+    }
 
     bool failed = false;
     auto entry_fn = (early_phase && p->early_init_fn) ? p->early_init_fn : p->init_fn;
     if (entry_fn) {
         // Call third-party plugin init WITHOUT holding g_mods_mtx to prevent any reentrant deadlock.
-        p->initialized = (entry_fn(&p->api) != 0);
+        bool ret_ok = (entry_fn(&p->api) != 0);
+        bool self_reported_failed = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mods_mtx);
+            auto rtit = g_mod_runtime.find(key);
+            if (rtit != g_mod_runtime.end() && rtit->second.init_failed) {
+                self_reported_failed = true;
+            }
+        }
+        p->initialized = ret_ok && !self_reported_failed;
         const bool init_active = mod_enabled && !mod_blocked;
         p->desired_enabled = init_active;
         p->delivered_enabled = init_active;
         p->desired_gen = 1;
         p->delivered_gen = 1;
         if (!p->initialized) {
+            RevokeCustomLanguagesForMod(mod_id);
+            CleanupModHostResources(mod_id.c_str());
             commit_failure(false, false, 0, L"初始化失败");
             failed = true;
         }
         LogInfo("PLUGIN", p->initialized ? (early_phase ? "EARLY_INIT_OK" : "INIT_OK") : "INIT_FAIL",
-                mod_id + "\\plugin.dll " + (p->initialized ? "initialized" : "init returned 0 (callbacks & VFS revoked)"));
+                mod_id + "\\plugin.dll " + (p->initialized ? "initialized" : "init failed (callbacks, services & VFS revoked)"));
     } else {
         commit_failure(false, true, 0, L"插件格式错误");
         failed = true;
@@ -595,6 +1223,7 @@ struct PendingToggleItem {
     YsXMod_OnToggle_Fn fn = nullptr;
     bool enabled = false;
     uint64_t generation = 0;
+    uint64_t instance_id = 0;
 };
 
 std::mutex g_toggle_dispatch_mtx;
@@ -676,7 +1305,7 @@ void DrainPluginToggleDispatcher() {
                 if (!p || !p->initialized || !p->on_toggle_fn) continue;
                 if (key_to_idx.find(kv.first) != key_to_idx.end()) continue;
                 if (!p->desired_enabled && p->delivered_enabled) {
-                    batch.push_back(PendingToggleItem{kv.first, p->on_toggle_fn, false, p->desired_gen});
+                    batch.push_back(PendingToggleItem{kv.first, p->on_toggle_fn, false, p->desired_gen, p->instance_id});
                 }
             }
 
@@ -687,7 +1316,7 @@ void DrainPluginToggleDispatcher() {
                 if (it == g_plugins.end() || !it->second || !it->second->initialized || !it->second->on_toggle_fn) continue;
                 const auto& p = it->second;
                 if (!p->desired_enabled && p->delivered_enabled) {
-                    batch.push_back(PendingToggleItem{key, p->on_toggle_fn, false, p->desired_gen});
+                    batch.push_back(PendingToggleItem{key, p->on_toggle_fn, false, p->desired_gen, p->instance_id});
                 }
             }
 
@@ -698,26 +1327,45 @@ void DrainPluginToggleDispatcher() {
                 if (it == g_plugins.end() || !it->second || !it->second->initialized || !it->second->on_toggle_fn) continue;
                 const auto& p = it->second;
                 if (p->desired_enabled && !p->delivered_enabled) {
-                    batch.push_back(PendingToggleItem{key, p->on_toggle_fn, true, p->desired_gen});
+                    batch.push_back(PendingToggleItem{key, p->on_toggle_fn, true, p->desired_gen, p->instance_id});
                 }
             }
         }
 
         if (batch.empty()) break;
+        const uint64_t batch_dep_gen = g_dep_gen.load(std::memory_order_acquire);
+        if (g_dep_reconciled_gen.load(std::memory_order_acquire) < batch_dep_gen) {
+            // Dependency state changed after failure; stop dispatching enables until reconcile completes.
+            return;
+        }
 
         for (const auto& item : batch) {
+            if (item.enabled && g_dep_gen.load(std::memory_order_acquire) != batch_dep_gen) {
+                // A dependency failed or changed mid-batch; exit dispatcher completely so reconcile recomputes.
+                return;
+            }
             YsXMod_OnToggle_Fn fn_to_call = nullptr;
             {
                 std::lock_guard<std::mutex> lk(g_mods_mtx);
+                if (item.enabled &&
+                    (g_cleanup_depth != 0 || g_dep_gen.load(std::memory_order_acquire) != batch_dep_gen ||
+                     g_dep_reconciled_gen.load(std::memory_order_acquire) < batch_dep_gen)) {
+                    // Re-verified under g_mods_mtx so a concurrent Host_ReportStatus(FAILED)
+                    // cannot race past the unlocked check above.
+                    return;
+                }
                 auto it = g_plugins.find(item.key);
-                if (it == g_plugins.end() || !it->second || !it->second->initialized || !it->second->on_toggle_fn) {
+                if (it == g_plugins.end() || !it->second || !it->second->initialized ||
+                    !it->second->on_toggle_fn || it->second->instance_id != item.instance_id) {
                     continue;
                 }
-                const auto& p = it->second;
+                auto& p = it->second;
                 // Drop stale notifications whose generation was superseded by a newer state change.
                 if (p->desired_gen != item.generation || p->desired_enabled != item.enabled || p->delivered_enabled == item.enabled) {
                     continue;
                 }
+                p->in_flight = true;
+                p->in_flight_enabled = item.enabled;
                 fn_to_call = p->on_toggle_fn;
             }
 
@@ -728,9 +1376,15 @@ void DrainPluginToggleDispatcher() {
             {
                 std::lock_guard<std::mutex> lk(g_mods_mtx);
                 auto it = g_plugins.find(item.key);
-                if (it != g_plugins.end() && it->second) {
-                    it->second->delivered_enabled = item.enabled;
-                    it->second->delivered_gen = item.generation;
+                if (it != g_plugins.end() && it->second && it->second->instance_id == item.instance_id) {
+                    it->second->in_flight = false;
+                    // Record what was actually executed if the plugin did not report FAILED during callback.
+                    // If desired_enabled flipped mid-callback, the next outer-loop iteration sees
+                    // desired_enabled != delivered_enabled and dispatches the compensating toggle.
+                    if (it->second->initialized) {
+                        it->second->delivered_enabled = item.enabled;
+                        it->second->delivered_gen = item.generation;
+                    }
                 }
             }
         }
@@ -754,6 +1408,11 @@ enum BtnId {
     BTN_TO_TITLE,
     BTN_CONFIRM_YES,
     BTN_CONFIRM_NO,
+    BTN_TAB_MODS,
+    BTN_TAB_IDS,
+    BTN_TAB_OWNERS,
+    BTN_TAB_DEPS,
+    BTN_TAB_IOSAVE,
     BTN_COUNT
 };
 
@@ -767,6 +1426,11 @@ RECT g_header_rect{0, 0, 0, 0};
 RECT g_panel_rect{0, 0, 0, 0};
 std::vector<RowHitbox> g_row_rects;
 int g_hover_row = -1;
+int g_active_tab = 0; // 0=MODs, 1=IDs, 2=Owners, 3=Deps, 4=IO&Save
+int g_diag_scroll = 0;
+int g_diag_total_lines = 0;
+int g_mod_scroll = 0;
+int g_mod_max_scroll = 0;
 bool g_confirm_to_title = false;
 bool g_pos_inited = false;
 int g_panel_x = 0;
@@ -1050,7 +1714,10 @@ bool ParseMajorMinor(const std::string& ver, int& maj, int& min) {
 
 void ReadModIni(const std::string& ini_path, ModEntry& e) {
     ReadKeyValueFile(ini_path, [&](const std::string& k, const std::string& v) {
-        if (_stricmp(k.c_str(), "name") == 0 && !v.empty()) {
+        if (!_stricmp(k.c_str(),"save_uuid")) e.save_uuid=v;
+        else if (!_stricmp(k.c_str(),"version")) e.package_version=v;
+        else if (!_stricmp(k.c_str(),"author")) e.author=v;
+        else if (_stricmp(k.c_str(), "name") == 0 && !v.empty()) {
             e.display_name = Utf8ToWide(v);
         } else if (_stricmp(k.c_str(), "name_zh") == 0 && !v.empty()) {
             e.display_name_zh = Utf8ToWide(v);
@@ -1089,6 +1756,8 @@ void ReadModIni(const std::string& ini_path, ModEntry& e) {
             e.requires_overlay = (v == "1" || _stricmp(v.c_str(), "true") == 0 || _stricmp(v.c_str(), "on") == 0);
         } else if (_stricmp(k.c_str(), "locked") == 0 && !v.empty()) {
             e.locked = (v == "1" || _stricmp(v.c_str(), "true") == 0 || _stricmp(v.c_str(), "on") == 0);
+        } else if ((_stricmp(k.c_str(), "type") == 0 || _stricmp(k.c_str(), "role") == 0) && !v.empty()) {
+            e.is_service = (_stricmp(v.c_str(), "service") == 0);
         } else if (_stricmp(k.c_str(), "min_host_version") == 0 && !v.empty()) {
             e.min_host_version = v;
         } else if (_stricmp(k.c_str(), "requires") == 0 && !v.empty()) {
@@ -1097,7 +1766,7 @@ void ReadModIni(const std::string& ini_path, ModEntry& e) {
             while (pos < v.size()) {
                 size_t comma = v.find(',', pos);
                 std::string tok = Utf8ToStrTrim(v.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos));
-                if (!tok.empty()) e.requires_ids.push_back(tok);
+                if (!tok.empty()) e.requires_ids.push_back(CoreFor(tok) ? CoreFor(tok)->id : tok);
                 if (comma == std::string::npos) break;
                 pos = comma + 1;
             }
@@ -1438,7 +2107,7 @@ void BuildVfsIndexLocked(const std::string& exe_dir) {
     std::unordered_map<std::string, size_t> canon_owner_idx;
     int total_conflicts = 0;
     for (size_t idx : order) {
-        const std::string mod_rel_base = "YsX PN Mod\\mods\\" + g_mods[idx].id + "\\override\\";
+        const std::string mod_rel_base = ModRelDir(g_mods[idx].id) + "override\\";
         const std::wstring w_ovr = Utf8ToWide(exe_dir + mod_rel_base);
         DWORD attr = GetFileAttributesW(w_ovr.c_str());
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -1451,7 +2120,7 @@ void BuildVfsIndexLocked(const std::string& exe_dir) {
     if (!key_owner_idx.empty()) {
         for (size_t i = 0; i < g_mods.size(); ++i) {
             if (g_mods[i].index_override || !IsModSessionEffective(g_mods[i])) continue;
-            const std::string mod_rel_base = "YsX PN Mod\\mods\\" + g_mods[i].id + "\\override\\";
+            const std::string mod_rel_base = ModRelDir(g_mods[i].id) + "override\\";
             const std::wstring w_ovr = Utf8ToWide(exe_dir + mod_rel_base);
             DWORD attr = GetFileAttributesW(w_ovr.c_str());
             if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
@@ -1473,7 +2142,20 @@ void BuildVfsIndexLocked(const std::string& exe_dir) {
     LogInfo("VFS", "INDEX_OK", imsg);
 }
 
-void ScanModsLocked(bool /*load_plugins*/ = false, bool sync_live_toggles = false) {
+// Called under g_mods_mtx. Overlapping writers leave publication to the
+// last cleanup/reconcile pass, including for the ordinary VFS index.
+bool PublishEffectiveStateLocked(bool force_bump = false) {
+    if (g_cleanup_depth || g_dep_gen.load() != g_dep_reconciled_gen.load()) {
+        g_pending_effective_bump |= force_bump;
+        return false;
+    }
+    SyncVfsResolverStatesLocked();
+    BuildVfsIndexLocked(GetExeDir());
+    return CommitEffectiveModsRevLocked(force_bump);
+}
+
+void ScanModsLocked(bool /*load_plugins*/ = false, bool sync_live_toggles = false,
+                    std::vector<std::string>* out_removed_ids = nullptr) {
     struct PrevModSnapshot {
         std::string id;
         bool hot_toggle = true;
@@ -1494,24 +2176,33 @@ void ScanModsLocked(bool /*load_plugins*/ = false, bool sync_live_toggles = fals
 
     auto cfg = LoadModsConfig(dir + "YsX PN Mod\\mods.cfg");
 
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW((w_mods_root + L"\\*").c_str(), &fd);
-    if (h != INVALID_HANDLE_VALUE) {
-        do {
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
-            if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
+    auto discover = [&](const std::string& id, bool builtin) {
             ModEntry e;
-            e.id = WideToUtf8(fd.cFileName);
-            e.display_name = fd.cFileName;
+            e.id = id;
+            e.display_name = Utf8ToWide(e.id);
             e.desc = L"自定义覆写 Mod";
-            ReadModIni(mods_root + "\\" + e.id + "\\mod.ini", e);
+            const auto ini = dir + ModRelDir(e.id) + "mod.ini";
+            if (builtin && !FileExistsUtf8(ini)) {
+                LogWarn("MODMGR", "CORE_MISSING_INI", e.id);
+                return;
+            }
+            ReadModIni(ini, e);
+            if (builtin) {
+                e.is_service = true;
+                e.hot_toggle = false;
+                if (!FileExistsUtf8(dir + ModRelDir(e.id) + "plugin.dll")) {
+                    LogWarn("MODMGR", "CORE_MISSING", e.id);
+                    return;
+                }
+            }
             const bool is_core = IsCoreModId(e.id);
-            if (!is_core && e.locked) {
+            const bool is_locked_service = e.is_service;
+            if (!is_core && !is_locked_service && e.locked) {
                 LogWarn("MODMGR", "LOCKED_IGNORED",
                         "Non-core mod '" + e.id + "' declared locked=1; ignoring core lock privilege.");
             }
             e.is_core = is_core;
-            e.locked = is_core;
+            e.locked = (is_core || is_locked_service);
             if (is_core) {
                 e.hot_toggle = false;
                 e.early_init = true;
@@ -1519,11 +2210,25 @@ void ScanModsLocked(bool /*load_plugins*/ = false, bool sync_live_toggles = fals
             }
             auto it = cfg.find(e.id);
             if (it != cfg.end()) e.enabled = it->second;
-            if (e.is_core) {
-                e.enabled = true; // Core MOD Manager is always force-enabled and cannot be disabled
+            if (e.is_core || e.locked) {
+                e.enabled = true; // Core MOD Manager & core service MODs (core_ui, core_world) cannot be disabled
             }
-            e.has_plugin_dll = FileExistsUtf8(mods_root + "\\" + e.id + "\\plugin.dll");
+            e.has_plugin_dll = FileExistsUtf8(dir + ModRelDir(e.id) + "plugin.dll");
             g_mods.push_back(std::move(e));
+    };
+    for (const auto& c : kCores) discover(c.id, true);
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((w_mods_root + L"\\*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) continue;
+            if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) continue;
+            auto id = WideToUtf8(fd.cFileName);
+            if (CoreFor(id)) {
+                LogWarn("MODMGR", "LEGACY_CORE_IGNORED", id);
+                continue;
+            }
+            discover(id, false);
         } while (FindNextFileW(h, &fd));
         FindClose(h);
     }
@@ -1539,8 +2244,9 @@ void ScanModsLocked(bool /*load_plugins*/ = false, bool sync_live_toggles = fals
             const std::string key = ToLowerAscii(pm.id);
             if (cur_keys.find(key) != cur_keys.end()) continue;
 
-            Host_RegisterPresentCallback(pm.id.c_str(), nullptr);
-            Host_RegisterVfsResolver(pm.id.c_str(), nullptr);
+            if (out_removed_ids) {
+                out_removed_ids->push_back(pm.id);
+            }
 
             auto pit = g_plugins.find(key);
             const bool had_loaded_plugin = (pit != g_plugins.end() && pit->second != nullptr);
@@ -1651,8 +2357,7 @@ void ScanModsLocked(bool /*load_plugins*/ = false, bool sync_live_toggles = fals
     }
 
     // 4. Rebuild VFS resolver states & override index using fully restored runtime states
-    SyncVfsResolverStatesLocked();
-    BuildVfsIndexLocked(dir);
+    PublishEffectiveStateLocked();
 
     if (sync_live_toggles) {
         SyncPluginDesiredToggleStatesLocked();
@@ -1672,8 +2377,10 @@ void ReconcileRuntimeStateIfNeeded() {
 
     for (;;) {
         std::vector<std::string> revoke_ids;
+        uint64_t recon_gen = 0;
         {
             std::lock_guard<std::mutex> lk(g_mods_mtx);
+            recon_gen = g_dep_gen.load(std::memory_order_acquire);
             ValidateModsLocked();
             for (auto& m : g_mods) {
                 if (!m.hot_toggle) {
@@ -1694,14 +2401,24 @@ void ReconcileRuntimeStateIfNeeded() {
                     revoke_ids.push_back(m.id);
                 }
             }
-            SyncVfsResolverStatesLocked();
-            BuildVfsIndexLocked(GetExeDir());
+            // Defer revision commit until CleanupModHostResources finishes revoking resources
+            // so core_world cannot observe the new revision before unregister_by_mod completes.
+            ++g_cleanup_depth;
             SyncPluginDesiredToggleStatesLocked();
             UpdateRestartNoteLocked();
         }
         for (const auto& id : revoke_ids) {
-            Host_RegisterPresentCallback(id.c_str(), nullptr);
-            Host_RegisterVfsResolver(id.c_str(), nullptr);
+            CleanupModHostResources(id.c_str());
+        }
+        bool committed_rev = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mods_mtx);
+            --g_cleanup_depth;
+            g_dep_reconciled_gen.store(recon_gen, std::memory_order_release);
+            committed_rev = PublishEffectiveStateLocked(!revoke_ids.empty());
+        }
+        if (committed_rev) {
+            NotifyEffectiveModsChanged();
         }
         // Serialized toggle dispatch runs WITHOUT holding g_mods_mtx or g_reconcile_sched_mtx.
         DrainPluginToggleDispatcher();
@@ -1743,14 +2460,25 @@ HFONT g_font_body = nullptr;
 HFONT g_font_small = nullptr;
 
 bool EnsureD3DResources(IDXGISwapChain* sc) {
-    if (!g_dev) {
-        if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&g_dev))) || !g_dev) {
-            return false;
-        }
+    ID3D11Device* cur_dev = nullptr;
+    if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), reinterpret_cast<void**>(&cur_dev))) || !cur_dev) {
+        return false;
+    }
+    if (g_dev != cur_dev) {
+        if (g_srv) { g_srv->Release(); g_srv = nullptr; }
+        if (g_tex) { g_tex->Release(); g_tex = nullptr; }
+        g_quad.Release();
+        if (g_ctx) { g_ctx->Release(); g_ctx = nullptr; }
+        if (g_dev) { g_dev->Release(); g_dev = nullptr; }
+        g_tex_w = 0;
+        g_tex_h = 0;
+        g_dev = cur_dev;
         g_dev->GetImmediateContext(&g_ctx);
         DXGI_SWAP_CHAIN_DESC sd{};
         sc->GetDesc(&sd);
         g_hwnd = sd.OutputWindow;
+    } else {
+        cur_dev->Release();
     }
 
     if (!g_quad.vs) {
@@ -1869,6 +2597,7 @@ struct UiStrings {
     const wchar_t* badge_restart_off;
     const wchar_t* badge_unloaded_restart;
     const wchar_t* badge_on_conflict;
+    const wchar_t* badge_service;
     const wchar_t* badge_on;
     const wchar_t* badge_unloaded;
     const wchar_t* confirm_title;
@@ -1880,6 +2609,8 @@ struct UiStrings {
     const wchar_t* btn_open_dir;
     const wchar_t* btn_to_title;
     const wchar_t* btn_to_title_wait;
+    const wchar_t* tab_labels[5];
+    const wchar_t* diag_scroll_fmt;
 };
 
 const UiStrings& GetUiStrings(ResolvedLang lang) {
@@ -1887,38 +2618,268 @@ const UiStrings& GetUiStrings(ResolvedLang lang) {
         L"MOD 管理器", L"%d/%d 生效", L"%d/%d 生效 · %d 异常", L"关闭 [F8]",
         L"暂未发现可选 Mod（放入 YsX PN Mod\\mods\\<名称>\\）",
         L"关闭", L"核心·常驻", L"初始化失败", L"已移除·需重启", L"降级运行",
-        L"重启后开启", L"重启后关闭", L"未加载·需重启", L"开启·冲突", L"开启", L"未加载",
+        L"重启后开启", L"重启后关闭", L"未加载·需重启", L"开启·冲突", L"基础服务", L"开启", L"未加载",
         L"确定强制返回标题？（未保存进度将丢失）", L"确认返回标题", L"取消",
         L"警告：主线程引导异常，部分插件可能未加载（见日志）",
         L"已保存设置！部分资源 Mod 需重启游戏生效。",
-        L"按住标题栏拖动 · 点击条目切换 · 按 F8 收起",
-        L"打开 mods 目录", L"回标题界面", L"回标题（未就绪）"
+        L"按住标题栏拖动 · 点击条目切换 · 滚轮翻页 · 按 F8 收起",
+        L"打开 mods 目录", L"回标题界面", L"回标题（未就绪）",
+        {L"MOD", L"编号", L"归属", L"依赖", L"读取·存档"},
+        L"第 %d-%d / %d 条（滚轮翻页）"
     };
     static const UiStrings kEn{
         L"MOD Manager", L"%d/%d Active", L"%d/%d Active · %d Issue", L"Close [F8]",
         L"No optional MODs found (put in YsX PN Mod\\mods\\<name>\\)",
         L"Off", L"Core", L"Init Failed", L"Removed·Restart", L"Degraded",
-        L"Restart: On", L"Restart: Off", L"Unloaded·Restart", L"On·Conflict", L"On", L"Unloaded",
+        L"Restart: On", L"Restart: Off", L"Unloaded·Restart", L"On·Conflict", L"Service", L"On", L"Unloaded",
         L"Force return to title screen? (Unsaved progress will be lost)", L"Confirm Title", L"Cancel",
         L"Warning: Main-thread bootstrap anomaly; check logs.",
         L"Saved! Some asset MODs require a game restart.",
-        L"Drag header to move · Click to toggle · F8 to close",
-        L"Open mods folder", L"Return to Title", L"Title (Not Ready)"
+        L"Drag header to move · Click to toggle · Wheel scroll · F8 to close",
+        L"Open mods folder", L"Return to Title", L"Title (Not Ready)",
+        {L"MODs", L"IDs", L"Owners", L"Deps", L"IO·Save"},
+        L"Lines %d-%d / %d (Mouse wheel)"
     };
     static const UiStrings kJa{
         L"MODマネージャー", L"%d/%d 有効", L"%d/%d 有効 · %d 異常", L"閉じる [F8]",
         L"MODが見つかりません (YsX PN Mod\\mods\\<名前>\\)",
         L"無効", L"コア·常駐", L"初期化失敗", L"削除済·要再起動", L"縮退動作",
-        L"再起動後ON", L"再起動後OFF", L"未読込·要再起動", L"有効·競合", L"有効", L"未読込",
+        L"再起動後ON", L"再起動後OFF", L"未読込·要再起動", L"有効·競合", L"サービス", L"有効", L"未読込",
         L"タイトル画面へ強制復帰しますか？（未保存データは失われます）", L"タイトルへ戻る", L"キャンセル",
         L"警告：起動ブート異常。一部プラグイン未読込（ログ参照）",
         L"設定を保存しました！一部MODは再起動後に反映されます。",
-        L"上部ドラッグで移動 · クリックで切替 · F8で閉じる",
-        L"modsフォルダを開く", L"タイトル画面へ", L"タイトル(準備中)"
+        L"上部ドラッグで移動 · クリック切替 · ホイールスクロール · F8で閉じる",
+        L"modsフォルダを開く", L"タイトル画面へ", L"タイトル(準備中)",
+        {L"MOD", L"番号", L"帰属", L"依存", L"読込·セーブ"},
+        L"%d-%d / %d 行（ホイールでスクロール）"
     };
     if (lang == ResolvedLang::En) return kEn;
     if (lang == ResolvedLang::Ja) return kJa;
     return kZh;
+}
+
+struct DiagLine {
+    std::wstring text;
+    COLORREF color = RGB(200, 218, 240);
+};
+
+std::vector<DiagLine> BuildDiagLines(int tab, const std::vector<ModEntry>& all_mods, ResolvedLang ui_lang) {
+    std::vector<DiagLine> out;
+    const bool zh = (ui_lang == ResolvedLang::Zh);
+    const bool ja = (ui_lang == ResolvedLang::Ja);
+    auto tr = [&](const wchar_t* z, const wchar_t* e, const wchar_t* j) -> const wchar_t* {
+        return zh ? z : (ja ? j : e);
+    };
+    const COLORREF col_hdr  = RGB(255, 220, 125);
+    const COLORREF col_ok   = RGB(144, 223, 185);
+    const COLORREF col_warn = RGB(255, 206, 92);
+    const COLORREF col_err  = RGB(255, 125, 115);
+    const COLORREF col_dim  = RGB(165, 185, 210);
+    const COLORREF col_info = RGB(205, 225, 248);
+
+    auto reg = static_cast<const YsXRegistrationV1*>(Host_GetService("ysx.registration", 1, nullptr));
+    const bool has_reg_diag = reg && reg->size >= offsetof(YsXRegistrationV1, visit_entries) + sizeof(reg->visit_entries) &&
+                              reg->generation && reg->visit_entries;
+
+    if (tab == 1) {
+        if (!has_reg_diag) {
+            out.push_back({tr(L"[未验证] ysx.registration 服务尚未就绪或无诊断接口",
+                              L"[Unverified] ysx.registration service unavailable",
+                              L"[未検証] ysx.registration サービス未準備"), col_warn});
+            return out;
+        }
+        struct Entry { std::string cat, key, val, owner; };
+        std::vector<Entry> items;
+        reg->visit_entries([](const char* c, const char* k, const char* v, const char* o, void* p) {
+            static_cast<std::vector<Entry>*>(p)->push_back({c ? c : "", k ? k : "", v ? v : "", o ? o : ""});
+        }, &items);
+        uint64_t gen = reg->generation();
+        int n_content = 0, n_event = 0, n_area = 0, n_q = 0;
+        for (const auto& e : items) {
+            if (e.cat == "content") ++n_content;
+            else if (e.cat == "event") ++n_event;
+            else if (e.cat == "area") ++n_area;
+            else if (e.cat == "quarantined") ++n_q;
+        }
+        wchar_t hdr[160]{};
+        swprintf_s(hdr, tr(L"世界缓存代次: gen_%llu  |  内容 %d · 事件 %d · 区域 %d · 隔离 %d",
+                           L"Published gen_%llu  |  content %d · event %d · area %d · quarantined %d",
+                           L"公開世代: gen_%llu  |  内容 %d · イベント %d · 領域 %d · 隔離 %d"),
+                   static_cast<unsigned long long>(gen), n_content, n_event, n_area, n_q);
+        out.push_back({hdr, n_q > 0 ? col_warn : col_hdr});
+        for (const auto& e : items) {
+            if (e.cat != "quarantined") continue;
+            out.push_back({L"[ERROR] " + Utf8ToWide(e.key + " -> " + e.val), col_err});
+            out.push_back({tr(L"  修复建议: 检查该包声明/依赖或运行 scripts/ysx.py check",
+                              L"  Fix: Inspect package manifests or run scripts/ysx.py check",
+                              L"  対処: 宣言・依存を確認するか scripts/ysx.py check を実行"), col_warn});
+        }
+        for (const auto& cat : {"event", "area", "content"}) {
+            for (const auto& e : items) {
+                if (e.cat != cat) continue;
+                out.push_back({L"[" + Utf8ToWide(e.cat) + L"] " + Utf8ToWide(e.key + " = " + e.val), col_info});
+            }
+        }
+        if (items.empty()) {
+            out.push_back({tr(L"当前未分配自定义编号。", L"No custom IDs allocated.", L"カスタム番号の割当はありません。"), col_dim});
+        }
+    } else if (tab == 2) {
+        out.push_back({tr(L"── 公共服务注册表 ──", L"-- Service Registry --", L"-- サービス登録 --"), col_hdr});
+        {
+            std::lock_guard<std::mutex> lk(g_services_mtx);
+            for (const auto& s : g_services) {
+                out.push_back({Utf8ToWide(s.name + " v" + std::to_string(s.version) + "  <-  " + s.mod_id), col_ok});
+            }
+        }
+        if (has_reg_diag) {
+            out.push_back({tr(L"── 地图归属 ──", L"-- Map Ownership --", L"-- マップ帰属 --"), col_hdr});
+            struct MapCtx { std::vector<DiagLine>* dst; COLORREF col; bool any; } mc{&out, col_info, false};
+            reg->visit_entries([](const char* c, const char* k, const char* v, const char*, void* p) {
+                auto* ctx = static_cast<MapCtx*>(p);
+                if (c && std::strcmp(c, "map") == 0) {
+                    ctx->dst->push_back({Utf8ToWide(std::string(k ? k : "") + "  <-  " + (v ? v : "")), ctx->col});
+                    ctx->any = true;
+                }
+            }, &mc);
+            if (!mc.any) out.push_back({tr(L"(无自定义地图)", L"(none)", L"(なし)"), col_dim});
+        }
+        out.push_back({tr(L"── 代码补丁区间 ──", L"-- Claimed Code Patches --", L"-- コードパッチ占有 --"), col_hdr});
+        std::unordered_set<std::string> claimed_mods;
+        {
+            std::lock_guard<std::mutex> lk(g_code_patches_mtx);
+            if (g_code_patches.empty()) {
+                out.push_back({tr(L"(无已申报区间)", L"(none)", L"(なし)"), col_dim});
+            }
+            for (const auto& cp : g_code_patches) {
+                claimed_mods.insert(ToLowerAscii(cp.mod_id));
+                wchar_t buf[192]{};
+                swprintf_s(buf, L"[0x%llX+%zu] %ls  <-  %ls",
+                           static_cast<unsigned long long>(cp.start),
+                           static_cast<size_t>(cp.end - cp.start),
+                           Utf8ToWide(cp.tag).c_str(), Utf8ToWide(cp.mod_id).c_str());
+                out.push_back({buf, col_info});
+            }
+        }
+        for (const auto& m : all_mods) {
+            if (m.is_core || m.is_service || !m.has_plugin_dll || !IsModSessionEffective(m)) continue;
+            if (!claimed_mods.count(ToLowerAscii(m.id))) {
+                out.push_back({tr(L"[未验证] 未申报代码区间的原生插件: ",
+                                  L"[Unverified] Plugin without patch claims: ",
+                                  L"[未検証] パッチ未申告プラグイン: ") + Utf8ToWide(m.id), col_warn});
+            }
+        }
+        out.push_back({tr(L"── 热键注册 ──", L"-- Registered Hotkeys --", L"-- ホットキー登録 --"), col_hdr});
+        {
+            std::lock_guard<std::mutex> lk(g_hotkeys_mtx);
+            out.push_back({L"VK_F8  <-  mod_manager (reserved)", col_dim});
+            for (const auto& hk : g_hotkeys) {
+                wchar_t buf[128]{};
+                swprintf_s(buf, L"VK=0x%02X mods=0x%X  <-  %ls", hk.vk_code, hk.modifiers, Utf8ToWide(hk.mod_id).c_str());
+                out.push_back({buf, col_info});
+            }
+        }
+        int conflicts = 0;
+        for (const auto& m : all_mods) {
+            if (m.conflict_count > 0) {
+                if (conflicts++ == 0) out.push_back({tr(L"── VFS 覆盖重叠 ──", L"-- VFS Override Overlaps --", L"-- VFS重複 --"), col_hdr});
+                wchar_t buf[192]{};
+                swprintf_s(buf, tr(L"[WARN] %ls 与高优先级包重叠 %d 个文件（按 priority 裁决）",
+                                   L"[WARN] %ls overlaps %d file(s) with higher-priority mod",
+                                   L"[WARN] %ls は上位MODと %d 件重複"),
+                           Utf8ToWide(m.id).c_str(), m.conflict_count);
+                out.push_back({buf, col_warn});
+            }
+        }
+    } else if (tab == 3) {
+        out.push_back({tr(L"── 依赖拓扑与健康状态 ──", L"-- Dependencies & Status --", L"-- 依存関係と状態 --"), col_hdr});
+        for (const auto& m : all_mods) {
+            std::string reqs;
+            for (size_t i = 0; i < m.requires_ids.size(); ++i) {
+                if (i) reqs += ",";
+                reqs += m.requires_ids[i];
+            }
+            const wchar_t* st = m.plugin_failed ? L"FAILED" :
+                                m.blocked ? L"BLOCKED" :
+                                m.plugin_degraded ? L"DEGRADED" :
+                                IsModSessionEffective(m) ? L"ACTIVE" :
+                                m.enabled ? L"RESTART" : L"OFF";
+            COLORREF col = (m.plugin_failed || m.blocked) ? col_err :
+                           (m.plugin_degraded ? col_warn : (IsModSessionEffective(m) ? col_ok : col_dim));
+            wchar_t buf[256]{};
+            swprintf_s(buf, L"[%ls] %ls (p=%d)  req: %ls",
+                       st, Utf8ToWide(m.id).c_str(), m.priority,
+                       reqs.empty() ? L"-" : Utf8ToWide(reqs).c_str());
+            out.push_back({buf, col});
+            if (!m.status_reason.empty()) {
+                out.push_back({L"  -> " + m.status_reason, col_warn});
+            }
+        }
+    } else if (tab == 4) {
+        out.push_back({tr(L"── 运行时 VFS 与追踪 ──", L"-- Runtime VFS & Trace --", L"-- VFSとトレース --"), col_hdr});
+        const int idx_cnt = g_vfs_index_count.load(std::memory_order_acquire);
+        const int rsv_cnt = g_vfs_cb_count.load(std::memory_order_acquire);
+        wchar_t buf[192]{};
+        swprintf_s(buf, tr(L"VFS 散文件索引: %d  |  活动解析器插件: %d",
+                           L"VFS Indexed Overrides: %d  |  Active Resolvers: %d",
+                           L"VFSインデックス: %d  |  有効リゾルバ: %d"), idx_cnt, rsv_cnt);
+        out.push_back({buf, col_info});
+        std::wstring trace_ini = Utf8ToWide(GetExeDir() + "YsX PN Mod\\config\\resource_trace.ini");
+        const int trace_on = GetPrivateProfileIntW(L"trace", L"enabled", 0, trace_ini.c_str());
+        wchar_t trace_match[64]{};
+        GetPrivateProfileStringW(L"trace", L"match", L"", trace_match, 64, trace_ini.c_str());
+        if (trace_on == 1 && trace_match[0] != L'\0') {
+            out.push_back({tr(L"资源追踪: 已启用（详见 logs\\vfs_trace.log）",
+                              L"Resource Trace: ON (see logs\\vfs_trace.log)",
+                              L"リソース追跡: ON (logs\\vfs_trace.log)"), col_ok});
+        } else {
+            out.push_back({tr(L"资源追踪: [未验证] 默认关闭（可在 config\\resource_trace.ini 开启）",
+                              L"Resource Trace: [Unverified] OFF (enable in config\\resource_trace.ini)",
+                              L"リソース追跡: [未検証] OFF (config\\resource_trace.ini で有効化)"), col_warn});
+        }
+        {
+            std::lock_guard<std::mutex> lk(g_vfs_cb_mtx);
+            for (const auto& r : g_vfs_cbs) {
+                swprintf_s(buf, L"  resolver: %ls (p=%d, %ls)",
+                           Utf8ToWide(r.mod_id).c_str(), r.priority, r.active ? L"ON" : L"OFF");
+                out.push_back({buf, r.active ? col_ok : col_dim});
+            }
+        }
+        out.push_back({tr(L"── 存档会话与权限状态 ──", L"-- Save Session & Permissions --", L"-- セーブと権限状態 --"), col_hdr});
+        YsXWallSnapshot wall{sizeof(wall)};
+        auto sys = static_cast<const YsXSystemV1*>(Host_GetService("ysx.system", 1, nullptr));
+        if (sys && sys->size >= offsetof(YsXSystemV1, wall_snapshot) + sizeof(sys->wall_snapshot) && sys->wall_snapshot && sys->wall_snapshot(&wall)) {
+            swprintf_s(buf, tr(L"会话 #%llu  |  可写: %ls  |  显式区域: %ls",
+                               L"Session #%llu  |  Writable: %ls  |  Explicit Scope: %ls",
+                               L"セッション #%llu  |  書込可: %ls  |  明示範囲: %ls"),
+                       static_cast<unsigned long long>(wall.session),
+                       wall.ready ? L"YES" : L"NO",
+                       wall.explicit_scope ? L"YES" : L"NO");
+            out.push_back({buf, wall.ready ? col_ok : col_warn});
+            swprintf_s(buf, tr(L"爬墙权限: 永久=%ls  基础=%ls  临时通过=%llu / 查询=%llu",
+                               L"Wall run: unlock=%ls  base=%ls  temp=%llu / checks=%llu",
+                               L"壁走り: 解放=%ls  基本=%ls  一時=%llu / 照会=%llu"),
+                       wall.unlocked ? L"ON" : L"OFF",
+                       wall.base_allowed ? L"ON" : L"OFF",
+                       static_cast<unsigned long long>(wall.temporary_checks),
+                       static_cast<unsigned long long>(wall.checks));
+            out.push_back({buf, col_info});
+        } else {
+            out.push_back({tr(L"[未验证] ysx.system 快照不可用",
+                              L"[Unverified] ysx.system snapshot unavailable",
+                              L"[未検証] ysx.system スナップショット不可"), col_warn});
+        }
+        out.push_back({tr(L"── 存档跟踪包清单 ──", L"-- Save-Tracked Packages --", L"-- セーブ追跡パッケージ --"), col_hdr});
+        int pkg_cnt = 0;
+        for (const auto& m : all_mods) {
+            if (m.is_core || m.is_service || m.save_uuid.empty()) continue;
+            ++pkg_cnt;
+            std::string short_uid = m.save_uuid.size() > 8 ? m.save_uuid.substr(0, 8) : m.save_uuid;
+            out.push_back({Utf8ToWide(m.id + " v" + (m.package_version.empty() ? "?" : m.package_version) +
+                                      " [" + short_uid + "]"), col_info});
+        }
+        if (pkg_cnt == 0) out.push_back({tr(L"(无带 UUID 的内容包)", L"(none)", L"(なし)"), col_dim});
+    }
+    return out;
 }
 
 const wchar_t* GetLangButtonLabel(UiLangPref pref, ResolvedLang resolved) {
@@ -1933,18 +2894,33 @@ const wchar_t* GetLangButtonLabel(UiLangPref pref, ResolvedLang resolved) {
 }
 
 void PaintOverlay(int client_w, int client_h) {
-    const int panel_w = 500;
+    const int panel_w = 540;
     const int row_h = 54;
 
-    std::vector<ModEntry> mods_copy;
+    std::vector<ModEntry> all_mods_copy;
     {
         std::lock_guard<std::mutex> lk(g_mods_mtx);
-        mods_copy = g_mods;
+        all_mods_copy = g_mods;
     }
+    std::vector<ModEntry> mods_copy = all_mods_copy;
 
     const auto lang_pref = static_cast<UiLangPref>(g_ui_lang_pref.load(std::memory_order_acquire));
     const ResolvedLang ui_lang = ResolveUiLang(mods_copy);
     const UiStrings& ui = GetUiStrings(ui_lang);
+    bool health[sizeof(kCores)/sizeof(kCores[0])]{};
+    {
+        std::lock_guard<std::mutex> lock(g_services_mtx);
+        for (const auto& m : mods_copy) {
+            auto c = CoreFor(m.id);
+            if (!c || !m.has_plugin_dll || m.plugin_degraded || !IsModSessionEffective(m)) continue;
+            for (const auto& service : g_services)
+                if (service.mod_id == m.id && service.name == c->service && service.iface_ptr && service.version)
+                    health[c-kCores] = true;
+        }
+    }
+    mods_copy.erase(std::remove_if(mods_copy.begin(), mods_copy.end(), [](const ModEntry& m){
+        return m.is_core || CoreFor(m.id);
+    }),mods_copy.end());
 
     const bool open = g_panel_open.load();
     const int desc_x = 52;
@@ -1956,29 +2932,82 @@ void PaintOverlay(int client_w, int client_h) {
         EnsureCanvas(panel_w, 64);
     }
 
+    const int tab_bar_h = 30;
     std::vector<int> row_heights;
     int total_rows_h = 0;
-    if (mods_copy.empty()) {
-        total_rows_h = row_h;
-    } else {
-        SelectObject(g_mem_dc, g_font_small);
-        row_heights.reserve(mods_copy.size());
-        for (const auto& m : mods_copy) {
-            int dh = 18;
-            const wchar_t* loc_desc = GetModLocalizedDesc(m, ui_lang);
-            if (loc_desc && loc_desc[0]) {
-                RECT calc_rc{0, 0, desc_r - desc_x, 0};
-                DrawTextW(g_mem_dc, loc_desc, -1, &calc_rc,
-                          DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
-                dh = (std::max)(18, static_cast<int>(calc_rc.bottom - calc_rc.top));
+    std::vector<DiagLine> diag_lines;
+    constexpr int kDiagVisibleRows = 16;
+    constexpr int kDiagLineH = 22;
+
+    if (g_active_tab == 0) {
+        if (mods_copy.empty()) {
+            total_rows_h = row_h;
+        } else {
+            SelectObject(g_mem_dc, g_font_small);
+            row_heights.reserve(mods_copy.size());
+            for (const auto& m : mods_copy) {
+                int dh = 18;
+                const wchar_t* loc_desc = GetModLocalizedDesc(m, ui_lang);
+                if (loc_desc && loc_desc[0]) {
+                    RECT calc_rc{0, 0, desc_r - desc_x, 0};
+                    DrawTextW(g_mem_dc, loc_desc, -1, &calc_rc,
+                              DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX | DT_CALCRECT);
+                    dh = (std::max)(18, static_cast<int>(calc_rc.bottom - calc_rc.top));
+                }
+                const int rh = (std::max)(58, desc_pad_top + dh + desc_pad_bot);
+                row_heights.push_back(rh);
+                total_rows_h += rh;
             }
-            const int rh = (std::max)(58, desc_pad_top + dh + desc_pad_bot);
-            row_heights.push_back(rh);
-            total_rows_h += rh;
         }
+    } else {
+        diag_lines = BuildDiagLines(g_active_tab, all_mods_copy, ui_lang);
+        g_diag_total_lines = static_cast<int>(diag_lines.size());
+        const int max_scroll = (std::max)(0, g_diag_total_lines - kDiagVisibleRows);
+        g_diag_scroll = (std::max)(0, (std::min)(g_diag_scroll, max_scroll));
+        total_rows_h = kDiagVisibleRows * kDiagLineH + 28;
     }
 
-    const int panel_h = 52 + total_rows_h + 72;
+    YsXWallSnapshot wall{sizeof(wall)};
+    auto sys=static_cast<const YsXSystemV1*>(Host_GetService("ysx.system",1,nullptr));
+    const bool show_wall=sys&&sys->size>=offsetof(YsXSystemV1,wall_snapshot)+sizeof(sys->wall_snapshot)&&sys->wall_snapshot&&sys->wall_snapshot(&wall);
+    const int core_rows = (static_cast<int>(sizeof(kCores)/sizeof(kCores[0])) + 1) / 2;
+    const int core_height=(g_active_tab==0)?(core_rows*22+(show_wall?22:0)):0;
+    const int chrome_h = 52 + tab_bar_h + core_height + 72;
+    int visible_rows_h = total_rows_h;
+    int mod_start_idx = 0;
+    int mod_end_idx = static_cast<int>(mods_copy.size());
+    bool mod_scrolled = false;
+    if (g_active_tab == 0 && !mods_copy.empty()) {
+        const int max_list_h = (std::max)(180, client_h - 40 - chrome_h);
+        if (total_rows_h > max_list_h) {
+            mod_scrolled = true;
+            const int avail_h = (std::max)(120, max_list_h - 20);
+            int max_start = static_cast<int>(mods_copy.size()) - 1;
+            int tail_h = 0;
+            for (int k = static_cast<int>(mods_copy.size()) - 1; k >= 0; --k) {
+                if (tail_h + row_heights[k] > avail_h && k < static_cast<int>(mods_copy.size()) - 1) break;
+                tail_h += row_heights[k];
+                max_start = k;
+            }
+            g_mod_max_scroll = (std::max)(0, max_start);
+            g_mod_scroll = (std::max)(0, (std::min)(g_mod_scroll, g_mod_max_scroll));
+            mod_start_idx = g_mod_scroll;
+            int acc_h = 0;
+            mod_end_idx = mod_start_idx;
+            while (mod_end_idx < static_cast<int>(mods_copy.size())) {
+                if (mod_end_idx > mod_start_idx && acc_h + row_heights[mod_end_idx] > avail_h) break;
+                acc_h += row_heights[mod_end_idx++];
+            }
+            visible_rows_h = acc_h + 20;
+        } else {
+            g_mod_scroll = 0;
+            g_mod_max_scroll = 0;
+        }
+    } else if (g_active_tab == 0) {
+        g_mod_scroll = 0;
+        g_mod_max_scroll = 0;
+    }
+    const int panel_h = chrome_h + visible_rows_h;
     const int canvas_w = panel_w;
     const int canvas_h = panel_h;
 
@@ -2055,16 +3084,53 @@ void PaintOverlay(int client_w, int client_h) {
                     hc ? 0xFF3A4E6E : 0xFF22324A, hc ? 0xFFFFD86B : 0xFF567399,
                     hc ? RGB(255, 224, 128) : RGB(220, 235, 255));
 
-        int ry = py + 52;
+        int ry = py + 50;
+        const int tab_pad = 12;
+        const int tab_gap = 6;
+        const int tab_w = (panel_w - tab_pad * 2 - tab_gap * 4) / 5;
+        for (int t = 0; t < 5; ++t) {
+            const BtnId bid = static_cast<BtnId>(BTN_TAB_MODS + t);
+            const bool active_t = (g_active_tab == t);
+            const bool hov_t = g_buttons[bid].hover;
+            const int tx = tab_pad + t * (tab_w + tab_gap);
+            draw_button(bid, tx, ry, tab_w, 24, ui.tab_labels[t],
+                        active_t ? 0xFF284366 : (hov_t ? 0xFF213552 : 0xFF131D2E),
+                        active_t ? 0xFFFFD86B : (hov_t ? 0xFF6B8EB8 : 0xFF344866),
+                        active_t ? RGB(255, 224, 128) : (hov_t ? RGB(230, 242, 255) : RGB(175, 195, 220)));
+        }
+        ry += tab_bar_h;
+
+        if (g_active_tab == 0) {
+        for (int n = 0; n < static_cast<int>(sizeof(health)/sizeof(health[0])); ++n) {
+            const bool ok = health[n];
+            const int x = 16 + (n % 2) * (panel_w / 2), y = ry + (n / 2) * 22;
+            auto label = Utf8ToWide(kCores[n].id);
+            label += ui_lang == ResolvedLang::Zh ? (ok ? L" 正常" : L" 不正常") :
+                     ui_lang == ResolvedLang::Ja ? (ok ? L" 正常" : L" 異常") : (ok ? L" OK" : L" Error");
+            DrawTextBox(label.c_str(), {x,y,x+panel_w/2-20,y+22}, g_font_small,
+                        ok ? RGB(144,223,185) : RGB(255,138,119), DT_LEFT|DT_VCENTER|DT_SINGLELINE);
+        }
+        if(show_wall){
+            wchar_t line[160]{};
+            const auto format=ui_lang==ResolvedLang::Zh?L"爬墙  永久 %ls   基础许可 %ls   临时通过 %llu / 查询 %llu":
+                ui_lang==ResolvedLang::Ja?L"壁走り  解放 %ls   基本許可 %ls   一時許可 %llu / 照会 %llu":
+                L"Wall run  Unlock %ls   Base %ls   Temp %llu / Checks %llu";
+            swprintf_s(line,format,wall.ready?(wall.unlocked?L"ON":L"OFF"):L"--",
+                       wall.ready?(wall.base_allowed?L"ON":L"OFF"):L"--",wall.temporary_checks,wall.checks);
+            DrawTextBox(line,{16,ry+core_rows*22,panel_w-12,ry+core_rows*22+22},g_font_small,RGB(180,210,240),
+                        DT_LEFT|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+        }
+        ry += core_height;
         if (mods_copy.empty()) {
             DrawTextBox(ui.empty_mods,
                         {16, ry, panel_w - 16, ry + row_h}, g_font_small, RGB(175, 190, 210),
                         DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
-            for (size_t i = 0; i < mods_copy.size(); ++i) {
+            for (int i = mod_start_idx; i < mod_end_idx; ++i) {
                 const auto& m = mods_copy[i];
                 const int rh = row_heights[i];
-                const bool hov = (!m.locked && static_cast<int>(i) == g_hover_row);
+                const int vis_idx = i - mod_start_idx;
+                const bool hov = (!m.locked && vis_idx == g_hover_row);
                 FillRectAlpha(8, ry + 3, panel_w - 16, rh - 6,
                               m.locked ? 0xFF142136 : (hov ? 0xFF21314C : 0xFF131C2B));
                 DrawBorderAlpha(8, ry + 3, panel_w - 16, rh - 6,
@@ -2089,16 +3155,18 @@ void PaintOverlay(int client_w, int client_h) {
                 // Localized Name + Wrapped Desc
                 const wchar_t* loc_name = GetModLocalizedName(m, ui_lang);
                 const wchar_t* loc_desc = GetModLocalizedDesc(m, ui_lang);
-                DrawTextBox(loc_name, {desc_x, ry + 6, desc_r, ry + 28},
-                            g_font_body, m.locked ? RGB(180, 228, 255) : (m.enabled ? RGB(240, 246, 255) : RGB(155, 170, 190)));
+                const COLORREF name_col = m.locked ? RGB(180, 228, 255)
+                    : (m.is_service && m.enabled ? RGB(190, 238, 255)
+                    : (m.enabled ? RGB(240, 246, 255) : RGB(155, 170, 190)));
+                DrawTextBox(loc_name, {desc_x, ry + 6, desc_r, ry + 28}, g_font_body, name_col);
                 DrawTextBox(loc_desc, {desc_x, ry + desc_pad_top, desc_r, ry + rh - desc_pad_bot},
                             g_font_small, RGB(145, 165, 192),
                             DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX);
 
-                // Status badge (locked / blocked / failed / pending restart / unloaded / conflict / active)
+                // Status badge (locked / blocked / failed / pending restart / unloaded / conflict / service / active)
                 const wchar_t* badge = ui.badge_off;
                 COLORREF badge_col = RGB(165, 175, 190);
-                if (m.is_core || m.locked) {
+                if (m.is_core) {
                     badge = ui.badge_core;
                     badge_col = RGB(130, 215, 255);
                 } else if (m.blocked && !m.status_reason.empty()) {
@@ -2113,6 +3181,12 @@ void PaintOverlay(int client_w, int client_h) {
                 } else if (m.plugin_degraded && m.enabled) {
                     badge = !m.status_reason.empty() ? m.status_reason.c_str() : ui.badge_degraded;
                     badge_col = RGB(255, 190, 85);
+                } else if (m.is_service) {
+                    badge = ui.badge_service;
+                    badge_col = RGB(110, 218, 255);
+                } else if (m.locked) {
+                    badge = ui.badge_core;
+                    badge_col = RGB(130, 215, 255);
                 } else if (!m.hot_toggle && m.enabled && !m.session_active) {
                     badge = ui.badge_restart_on;
                     badge_col = RGB(255, 206, 92);
@@ -2138,6 +3212,31 @@ void PaintOverlay(int client_w, int client_h) {
 
                 g_row_rects.push_back({{anchor_x + 8, anchor_y + ry + 3, anchor_x + panel_w - 8, anchor_y + ry + rh - 3}, m.id});
                 ry += rh;
+            }
+            if (mod_scrolled) {
+                wchar_t pg[96]{};
+                swprintf_s(pg, ui.diag_scroll_fmt, mod_start_idx + 1, mod_end_idx, static_cast<int>(mods_copy.size()));
+                DrawTextBox(pg, {16, ry, panel_w - 16, ry + 20}, g_font_small, RGB(145, 175, 210),
+                            DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+        } else {
+            const int box_x = 12, box_w = panel_w - 24, box_h = kDiagVisibleRows * kDiagLineH + 22;
+            FillRectAlpha(box_x, ry + 2, box_w, box_h, 0xFF0E1624);
+            DrawBorderAlpha(box_x, ry + 2, box_w, box_h, 0xFF2D4362, 1);
+            const int start = g_diag_scroll;
+            const int end = (std::min)(static_cast<int>(diag_lines.size()), start + kDiagVisibleRows);
+            for (int idx = start; idx < end; ++idx) {
+                const int ly = ry + 6 + (idx - start) * kDiagLineH;
+                DrawTextBox(diag_lines[idx].text.c_str(), {box_x + 10, ly, box_x + box_w - 10, ly + kDiagLineH},
+                            g_font_small, diag_lines[idx].color,
+                            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            }
+            if (!diag_lines.empty()) {
+                wchar_t pg[96]{};
+                swprintf_s(pg, ui.diag_scroll_fmt, start + 1, end, static_cast<int>(diag_lines.size()));
+                DrawTextBox(pg, {box_x + 10, ry + box_h - 18, box_x + box_w - 10, ry + box_h},
+                            g_font_small, RGB(135, 160, 190), DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             }
         }
 
@@ -2205,11 +3304,10 @@ std::atomic<uint32_t> g_qpc_calls_this_frame{0};
 std::atomic<int64_t> g_last_returned_qpc{0};
 
 UINT WINAPI Hook_GetRawInputBuffer(PRAWINPUT pData, PUINT pcbSize, UINT cbSizeHeader) {
-    if (g_panel_open.load(std::memory_order_relaxed)) {
-        if (g_orig_GetRawInputBuffer && pData && pcbSize && *pcbSize > 0) {
-            // Drain queued raw input so clicks/deltas don't burst when F8 closes.
-            g_orig_GetRawInputBuffer(pData, pcbSize, cbSizeHeader);
-        }
+    if (g_panel_open.load(std::memory_order_relaxed) || g_photo_input.blockingRaw()) {
+        // Even a size-only poll must consume queued data, never fill the game buffer.
+        if (g_orig_GetRawInputBuffer)
+            PhotoInput::drain(g_orig_GetRawInputBuffer,cbSizeHeader);
         if (pcbSize) *pcbSize = 0;
         return 0;
     }
@@ -2253,6 +3351,7 @@ int g_cursor_show_delta = 0;
 
 void SetPanelOpen(bool open) {
     const bool prev = g_panel_open.exchange(open);
+    if (open) g_photo_input.clear();
     if (open == prev) return;
 
     if (open) {
@@ -2263,9 +3362,23 @@ void SetPanelOpen(bool open) {
             }
         }
         g_qpc_calls_this_frame.store(0, std::memory_order_relaxed);
+        std::vector<std::string> removed_ids;
         {
             std::lock_guard<std::mutex> lk(g_mods_mtx);
-            ScanModsLocked(false, true);
+            ++g_cleanup_depth;
+            ScanModsLocked(false, true, &removed_ids);
+        }
+        for (const auto& rid : removed_ids) {
+            CleanupModHostResources(rid.c_str());
+        }
+        bool committed_rev = false;
+        {
+            std::lock_guard<std::mutex> lk(g_mods_mtx);
+            --g_cleanup_depth;
+            committed_rev = PublishEffectiveStateLocked(!removed_ids.empty());
+        }
+        if (committed_rev) {
+            NotifyEffectiveModsChanged();
         }
         DrainPluginToggleDispatcher();
         g_confirm_to_title = false;
@@ -2321,6 +3434,16 @@ LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
         SetPanelOpen(!g_panel_open.load());
         return 0;
     }
+    if (!g_panel_open.load()) {
+        if (msg == WM_INPUT && g_photo_input.blockingRaw()) return DefWindowProcW(hWnd, msg, wParam, lParam);
+        if (g_photo_input.consume(msg, wParam, lParam))
+            return 0;
+    }
+    if (msg == WM_KEYDOWN && !g_panel_open.load() && (lParam & (1 << 30)) == 0) {
+        if (DispatchRegisteredHotkey(static_cast<uint32_t>(wParam))) {
+            return 0;
+        }
+    }
 
     if (g_panel_open.load()) {
         if (msg == WM_SETCURSOR) {
@@ -2350,6 +3473,7 @@ LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                 !g_confirm_to_title,
                 g_confirm_to_title,
                 g_confirm_to_title,
+                true, true, true, true, true,
             };
             for (int i = 0; i < BTN_COUNT; ++i) {
                 const bool h = active[i] && PtInRectSimple(g_buttons[i].rect, x, y);
@@ -2375,6 +3499,17 @@ LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (PtInRectSimple(g_buttons[BTN_CLOSE].rect, x, y)) {
                 SetPanelOpen(false);
                 return 0;
+            }
+            for (int t = 0; t < 5; ++t) {
+                if (PtInRectSimple(g_buttons[BTN_TAB_MODS + t].rect, x, y)) {
+                    if (g_active_tab != t) {
+                        g_active_tab = t;
+                        g_diag_scroll = 0;
+                        g_hover_row = -1;
+                        g_overlay_dirty.store(true);
+                    }
+                    return 0;
+                }
             }
             if (PtInRectSimple(g_buttons[BTN_LANG].rect, x, y)) {
                 const int cur = g_ui_lang_pref.load(std::memory_order_acquire);
@@ -2417,6 +3552,7 @@ LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             for (size_t i = 0; i < g_row_rects.size(); ++i) {
                 if (PtInRectSimple(g_row_rects[i].rect, x, y)) {
                     const std::string clicked_id = g_row_rects[i].mod_id;
+                    bool eff_changed = false;
                     {
                         std::lock_guard<std::mutex> lk(g_mods_mtx);
                         ModEntry* target = nullptr;
@@ -2444,12 +3580,10 @@ LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                             if (!target->hot_toggle || target->removed_pending_restart) {
                                 // Restart-only or removed-then-restored MOD: its own VFS & plugin state remain
                                 // locked for this session while rebuilding VFS index cleanly updates dependents.
-                                SyncVfsResolverStatesLocked();
-                                BuildVfsIndexLocked(GetExeDir());
+                                eff_changed = PublishEffectiveStateLocked();
                                 SyncPluginDesiredToggleStatesLocked();
                             } else {
-                                SyncVfsResolverStatesLocked();
-                                BuildVfsIndexLocked(GetExeDir());
+                                eff_changed = PublishEffectiveStateLocked();
                                 SyncPluginDesiredToggleStatesLocked();
                                 if (!target->blocked && !target->plugin_failed) {
                                     if (!target->has_plugin_dll && target->index_override) {
@@ -2465,6 +3599,9 @@ LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
                             LogInfo("MODMGR", "TOGGLE", target->id + "=" + (target->enabled ? "1" : "0") +
                                     (live_handled ? " [live]" : " [restart]"));
                         }
+                    }
+                    if (eff_changed) {
+                        NotifyEffectiveModsChanged();
                     }
                     DrainPluginToggleDispatcher();
                     g_overlay_dirty.store(true);
@@ -2485,6 +3622,26 @@ LRESULT CALLBACK Hook_WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
             if (g_dragging) {
                 g_dragging = false;
                 ReleaseCapture();
+            }
+            return 0;
+        } else if (msg == WM_MOUSEWHEEL) {
+            const int delta = GET_WHEEL_DELTA_WPARAM(wParam);
+            if (g_active_tab == 0) {
+                const int step = (delta > 0) ? -1 : 1;
+                const int next = (std::max)(0, (std::min)(g_mod_scroll + step, g_mod_max_scroll));
+                if (next != g_mod_scroll) {
+                    g_mod_scroll = next;
+                    g_hover_row = -1;
+                    g_overlay_dirty.store(true);
+                }
+            } else {
+                const int step = (delta > 0) ? -3 : 3;
+                const int max_scroll = (std::max)(0, g_diag_total_lines - 16);
+                const int next = (std::max)(0, (std::min)(g_diag_scroll + step, max_scroll));
+                if (next != g_diag_scroll) {
+                    g_diag_scroll = next;
+                    g_overlay_dirty.store(true);
+                }
             }
             return 0;
         } else if (msg == WM_INPUT) {
@@ -2535,6 +3692,22 @@ void DrawOverlayOnBackBuffer(ID3D11Texture2D* back, int cw, int ch) {
 }
 
 HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
+    thread_local bool t_in_present_hook = false;
+    if (t_in_present_hook) {
+        static std::atomic<bool> s_logged_reentry{false};
+        if (!s_logged_reentry.exchange(true, std::memory_order_acq_rel)) {
+            LogWarn("MODMGR", "PRESENT_REENTRY",
+                    "Detected Present hook re-entrancy (overlay cycle); breaking recursion.");
+        }
+        return S_OK;
+    }
+    struct PresentReentryGuard {
+        bool& flag;
+        PresentReentryGuard(bool& f) : flag(f) { flag = true; }
+        ~PresentReentryGuard() { flag = false; }
+    } reentry_guard(t_in_present_hook);
+    g_photo_input.frame();
+
     g_qpc_calls_this_frame.store(0, std::memory_order_relaxed);
     ReconcileRuntimeStateIfNeeded();
     TryRunPendingReturnToTitle();
@@ -2550,8 +3723,8 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
                 {
                     std::lock_guard<std::mutex> lock(g_present_cb_mtx);
                     cbs.reserve(g_present_cbs.size());
-                    for (const auto& kv : g_present_cbs) {
-                        if (kv.second) cbs.push_back(kv.second);
+                    for (const auto& entry : g_present_cbs) {
+                        if (entry.active && entry.cb) cbs.push_back(entry.cb);
                     }
                 }
                 if (!cbs.empty()) {
@@ -2656,6 +3829,152 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
     return g_orig_Present(sc, sync, flags);
 }
 
+std::mutex g_present_hook_mtx;
+std::atomic<bool> g_present_hook_installed{false};
+
+using CreateSwapChain_Fn = HRESULT(WINAPI*)(IDXGIFactory*, IUnknown*, DXGI_SWAP_CHAIN_DESC*, IDXGISwapChain**);
+using CreateSwapChainForHwnd_Fn = HRESULT(WINAPI*)(IDXGIFactory2*, IUnknown*, HWND, const DXGI_SWAP_CHAIN_DESC1*,
+                                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC*, IDXGIOutput*, IDXGISwapChain1**);
+
+CreateSwapChain_Fn g_orig_CreateSwapChain = nullptr;
+CreateSwapChainForHwnd_Fn g_orig_CreateSwapChainForHwnd = nullptr;
+
+void SuspendPresentHookBeforeCreateSwapChain() {
+    std::lock_guard<std::mutex> lk(g_present_hook_mtx);
+    if (g_present_slot && g_orig_Present && *g_present_slot == reinterpret_cast<void*>(&Hook_Present)) {
+        DWORD old_prot = 0;
+        if (VirtualProtect(g_present_slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+            *g_present_slot = reinterpret_cast<void*>(g_orig_Present);
+            DWORD dummy_prot = 0;
+            VirtualProtect(g_present_slot, sizeof(void*), old_prot, &dummy_prot);
+        }
+    }
+}
+
+bool AttachPresentHookToSwapChain(IDXGISwapChain* sc, const char* source) {
+    if (!sc) return false;
+    std::lock_guard<std::mutex> lk(g_present_hook_mtx);
+    void** vtbl = *reinterpret_cast<void***>(sc);
+    if (!vtbl) return false;
+    void** slot = &vtbl[8];
+    if (*slot == reinterpret_cast<void*>(&Hook_Present)) {
+        g_present_slot = slot;
+        g_present_hook_installed.store(true, std::memory_order_release);
+        return true;
+    }
+    DWORD old_prot = 0;
+    if (!VirtualProtect(slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
+        return false;
+    }
+    g_present_slot = slot;
+    g_orig_Present = reinterpret_cast<Present_Fn>(*slot);
+    *slot = reinterpret_cast<void*>(&Hook_Present);
+    DWORD dummy_prot = 0;
+    VirtualProtect(slot, sizeof(void*), old_prot, &dummy_prot);
+    g_present_hook_installed.store(true, std::memory_order_release);
+    g_host_caps.present_available.store(true, std::memory_order_release);
+    g_host_caps.SetOverlayState(OverlayCapState::Available);
+    g_overlay_dirty.store(true);
+    char msg[192]{};
+    std::snprintf(msg, sizeof(msg),
+                  "DX11 IDXGISwapChain::Present hooked via %s (orig=%p) for MOD Manager overlay (F8).",
+                  source ? source : "unknown", reinterpret_cast<void*>(g_orig_Present));
+    LogInfo("MODMGR", "PRESENT_HOOK", msg);
+    return true;
+}
+
+thread_local int t_create_sc_depth = 0;
+
+HRESULT WINAPI Hook_CreateSwapChain(IDXGIFactory* self, IUnknown* pDevice,
+                                    DXGI_SWAP_CHAIN_DESC* pDesc, IDXGISwapChain** ppSwapChain) {
+    const bool outer = (t_create_sc_depth++ == 0);
+    if (outer) SuspendPresentHookBeforeCreateSwapChain();
+    HRESULT hr = g_orig_CreateSwapChain ? g_orig_CreateSwapChain(self, pDevice, pDesc, ppSwapChain) : E_FAIL;
+    --t_create_sc_depth;
+    if (outer && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
+        AttachPresentHookToSwapChain(*ppSwapChain, "CreateSwapChain");
+    }
+    return hr;
+}
+
+HRESULT WINAPI Hook_CreateSwapChainForHwnd(IDXGIFactory2* self, IUnknown* pDevice, HWND hWnd,
+                                           const DXGI_SWAP_CHAIN_DESC1* pDesc,
+                                           const DXGI_SWAP_CHAIN_FULLSCREEN_DESC* pFullscreenDesc,
+                                           IDXGIOutput* pRestrictToOutput,
+                                           IDXGISwapChain1** ppSwapChain) {
+    const bool outer = (t_create_sc_depth++ == 0);
+    if (outer) SuspendPresentHookBeforeCreateSwapChain();
+    HRESULT hr = g_orig_CreateSwapChainForHwnd
+        ? g_orig_CreateSwapChainForHwnd(self, pDevice, hWnd, pDesc, pFullscreenDesc, pRestrictToOutput, ppSwapChain)
+        : E_FAIL;
+    --t_create_sc_depth;
+    if (outer && SUCCEEDED(hr) && ppSwapChain && *ppSwapChain) {
+        AttachPresentHookToSwapChain(*ppSwapChain, "CreateSwapChainForHwnd");
+    }
+    return hr;
+}
+
+bool InstallDxgiFactoryHooks() {
+    ID3D11Device* dev = nullptr;
+    ID3D11DeviceContext* ctx = nullptr;
+    D3D_FEATURE_LEVEL fl{};
+    HRESULT hr = D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+                                   nullptr, 0, D3D11_SDK_VERSION, &dev, &fl, &ctx);
+    if (FAILED(hr) || !dev) {
+        return false;
+    }
+    bool hooked_any = false;
+    IDXGIDevice* dxgi_dev = nullptr;
+    if (SUCCEEDED(dev->QueryInterface(__uuidof(IDXGIDevice), reinterpret_cast<void**>(&dxgi_dev))) && dxgi_dev) {
+        IDXGIAdapter* adapter = nullptr;
+        if (SUCCEEDED(dxgi_dev->GetAdapter(&adapter)) && adapter) {
+            IDXGIFactory* factory = nullptr;
+            if (SUCCEEDED(adapter->GetParent(__uuidof(IDXGIFactory), reinterpret_cast<void**>(&factory))) && factory) {
+                void** fvtbl = *reinterpret_cast<void***>(factory);
+                if (fvtbl) {
+                    DWORD old_prot = 0;
+                    if (VirtualProtect(&fvtbl[10], sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                        if (fvtbl[10] != reinterpret_cast<void*>(&Hook_CreateSwapChain)) {
+                            g_orig_CreateSwapChain = reinterpret_cast<CreateSwapChain_Fn>(fvtbl[10]);
+                            fvtbl[10] = reinterpret_cast<void*>(&Hook_CreateSwapChain);
+                        }
+                        DWORD dummy_prot = 0;
+                        VirtualProtect(&fvtbl[10], sizeof(void*), old_prot, &dummy_prot);
+                        hooked_any = true;
+                    }
+                }
+                IDXGIFactory2* factory2 = nullptr;
+                if (SUCCEEDED(factory->QueryInterface(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&factory2))) && factory2) {
+                    void** f2vtbl = *reinterpret_cast<void***>(factory2);
+                    if (f2vtbl) {
+                        DWORD old_prot = 0;
+                        if (VirtualProtect(&f2vtbl[15], sizeof(void*), PAGE_READWRITE, &old_prot)) {
+                            if (f2vtbl[15] != reinterpret_cast<void*>(&Hook_CreateSwapChainForHwnd)) {
+                                g_orig_CreateSwapChainForHwnd = reinterpret_cast<CreateSwapChainForHwnd_Fn>(f2vtbl[15]);
+                                f2vtbl[15] = reinterpret_cast<void*>(&Hook_CreateSwapChainForHwnd);
+                            }
+                            DWORD dummy_prot = 0;
+                            VirtualProtect(&f2vtbl[15], sizeof(void*), old_prot, &dummy_prot);
+                            hooked_any = true;
+                        }
+                    }
+                    factory2->Release();
+                }
+                factory->Release();
+            }
+            adapter->Release();
+        }
+        dxgi_dev->Release();
+    }
+    if (ctx) ctx->Release();
+    dev->Release();
+    if (hooked_any) {
+        LogInfo("MODMGR", "DXGI_FACTORY_HOOK",
+                "Hooked IDXGIFactory::CreateSwapChain / CreateSwapChainForHwnd (Steam Overlay cycle-safe).");
+    }
+    return hooked_any;
+}
+
 bool InstallPresentHook() {
     WNDCLASSA wc{};
     wc.lpfnWndProc = DefWindowProcA;
@@ -2687,19 +4006,7 @@ bool InstallPresentHook() {
                                                nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx);
     bool ok = false;
     if (SUCCEEDED(hr) && sc) {
-        void** vtbl = *reinterpret_cast<void***>(sc);
-        g_present_slot = &vtbl[8];
-        DWORD old_prot = 0;
-        if (VirtualProtect(g_present_slot, sizeof(void*), PAGE_READWRITE, &old_prot)) {
-            g_orig_Present = reinterpret_cast<Present_Fn>(*g_present_slot);
-            *g_present_slot = reinterpret_cast<void*>(&Hook_Present);
-            DWORD dummy_prot = 0;
-            VirtualProtect(g_present_slot, sizeof(void*), old_prot, &dummy_prot);
-            ok = true;
-            g_host_caps.present_available.store(true, std::memory_order_release);
-            g_host_caps.SetOverlayState(OverlayCapState::Available);
-            LogInfo("MODMGR", "PRESENT_HOOK", "DX11 IDXGISwapChain::Present hooked for MOD Manager overlay (F8).");
-        }
+        ok = AttachPresentHookToSwapChain(sc, "DummySwapChain");
         sc->Release();
         if (ctx) ctx->Release();
         if (dev) dev->Release();
@@ -2737,9 +4044,22 @@ DWORD WINAPI OverlayInitThread(LPVOID) {
             }
         }
     }
-    Sleep(1500);
-    if (!InstallPresentHook()) {
-        ReconcileRuntimeStateIfNeeded();
+    // Hook IDXGIFactory::CreateSwapChain / CreateSwapChainForHwnd immediately so we attach
+    // to the game's real SwapChain AFTER Steam Overlay finishes hooking it, and suspend
+    // our vtable hook across any SwapChain recreation (eliminates Steam Overlay recursion).
+    const bool factory_ok = InstallDxgiFactoryHooks();
+    if (factory_ok) {
+        for (int waited_ms = 0; waited_ms < 25000; waited_ms += 100) {
+            if (g_present_hook_installed.load(std::memory_order_acquire)) {
+                return 0;
+            }
+            Sleep(100);
+        }
+    }
+    if (!g_present_hook_installed.load(std::memory_order_acquire)) {
+        if (!InstallPresentHook()) {
+            ReconcileRuntimeStateIfNeeded();
+        }
     }
     g_overlay_dirty.store(true);
     return 0;
@@ -2760,6 +4080,7 @@ void LoadEarlyPluginsOnce() {
             LogWarn("MODMGR", "E001", "Generic VFS hook was skipped; see log above.");
         }
         g_host_caps.vfs_available = IsGenericVfsAvailable();
+        g_host_caps.lang_registry_available = ProbeLanguageRegistry();
         g_host_caps.raw_input_hook_available = g_iat_raw_ok.load(std::memory_order_acquire);
         g_host_caps.qpc_hook_available = g_iat_qpc_ok.load(std::memory_order_acquire);
 
@@ -2779,10 +4100,11 @@ void LoadEarlyPluginsOnce() {
             ResolveReturnToTitle();
             g_host_caps.return_to_title_available = (g_ret_title_ready.load(std::memory_order_acquire));
 
-            char caps_msg[192]{};
+            char caps_msg[256]{};
             std::snprintf(caps_msg, sizeof(caps_msg),
-                          "HostCapabilities: VFS=%d ReturnToTitle=%d QPC=%d RawInput=%d",
+                          "HostCapabilities: VFS=%d LangRegistry=%d ServiceRegistry=1 ReturnToTitle=%d QPC=%d RawInput=%d",
                           g_host_caps.vfs_available ? 1 : 0,
+                          g_host_caps.lang_registry_available ? 1 : 0,
                           g_host_caps.return_to_title_available ? 1 : 0,
                           g_host_caps.qpc_hook_available ? 1 : 0,
                           g_host_caps.raw_input_hook_available ? 1 : 0);
@@ -2791,7 +4113,7 @@ void LoadEarlyPluginsOnce() {
             ScanModsLocked(false);
 
             char init_msg[160]{};
-            std::snprintf(init_msg, sizeof(init_msg), "Discovered %zu mod(s) from YsX PN Mod\\mods\\ (host v%d.%d)",
+            std::snprintf(init_msg, sizeof(init_msg), "Discovered %zu mod(s) from mods and core_mod (host v%d.%d)",
                           g_mods.size(), kHostVersionMajor, kHostVersionMinor);
             LogInfo("MODMGR", "INIT", init_msg);
 
@@ -2811,6 +4133,16 @@ void LoadEarlyPluginsOnce() {
                 ValidateModsLocked();
             }
         }
+        std::vector<std::string> lang_mod_ids;
+        if (!FinalizeLanguageRegistry(&lang_mod_ids)) {
+            any_failed = true;
+            for (const auto& lmid : lang_mod_ids) {
+                Host_ReportStatus(lmid.c_str(), YSX_MOD_STATUS_FAILED, "语言注册失败");
+            }
+            std::lock_guard<std::mutex> lk(g_mods_mtx);
+            ValidateModsLocked();
+        }
+
         char early_msg[160]{};
         std::snprintf(early_msg, sizeof(early_msg), "Processed %zu early_init mod(s) on main thread before game main.",
                       early_child_count);
@@ -2844,6 +4176,7 @@ void LoadEarlyPluginsOnce() {
                 }
             }
             if (any_failed) {
+                const uint64_t recon_gen = g_dep_gen.load(std::memory_order_acquire);
                 ValidateModsLocked();
                 for (auto& m : g_mods) {
                     if (!m.hot_toggle) {
@@ -2855,8 +4188,8 @@ void LoadEarlyPluginsOnce() {
                         m.session_active = IsModSessionEffective(m);
                     }
                 }
-                SyncVfsResolverStatesLocked();
-                BuildVfsIndexLocked(dir);
+                g_dep_reconciled_gen.store(recon_gen, std::memory_order_release);
+                PublishEffectiveStateLocked();
                 SyncPluginDesiredToggleStatesLocked();
                 LogWarn("MODMGR", "VFS_REVOKED", "Rebuilt VFS index and dependency states after plugin initialization failure.");
             }
@@ -2893,7 +4226,21 @@ void LoadEarlyPluginsOnce() {
         std::snprintf(ready_msg, sizeof(ready_msg),
                       "Summary: Discovered=%zu Core=%zu Initialized=%zu Active=%zu Disabled=%zu Failed=%zu Degraded=%zu",
                       discovered_cnt, core_cnt, initialized_cnt, active_cnt, disabled_cnt, failed_cnt, degraded_cnt);
+        // Snapshot under lock, then log outside it. Initialization alone is not service ownership.
+        std::vector<RegisteredService> audit;
+        {
+            std::lock_guard<std::mutex> lock(g_services_mtx);
+            audit=g_services;
+        }
+        for(const auto& core:kCores){
+            for(const auto& service:audit){
+                if(_stricmp(core.service,service.name.c_str())!=0)continue;
+                LogInfo("MODMGR","CORE_SERVICE",service.name+" owner="+service.mod_id+
+                        " version="+std::to_string(service.version));
+            }
+        }
         LogInfo("MODMGR", "PLUGINS_READY", ready_msg);
+        g_startup_plugins_loaded.store(true, std::memory_order_release);
 
         HANDLE evt = g_early_done_evt;
         if (evt) {
@@ -2910,6 +4257,13 @@ int InitModManager(bool from_main_thread, const char* core_mod_id) {
         std::lock_guard<std::mutex> lk(g_mods_mtx);
         g_core_mod_id = core_mod_id;
     }
+    g_iat_si_ok.store(from_main_thread, std::memory_order_release);
+    if (!from_main_thread) {
+        g_bootstrap_failed.store(true, std::memory_order_release);
+        g_last_boot_result.store(YSX_CORE_BOOT_INVALID_PHASE, std::memory_order_release);
+        LogError("MODMGR", "INVALID_PHASE", "InitModManager invoked off main thread; aborting without patching IAT or hooks.");
+        return YSX_CORE_BOOT_INVALID_PHASE;
+    }
     g_early_done_evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     HMODULE exe = GetModuleHandleW(nullptr);
     g_iat_raw_ok.store(PatchIatEntry(exe, "USER32.dll", "GetRawInputBuffer",
@@ -2920,19 +4274,13 @@ int InitModManager(bool from_main_thread, const char* core_mod_id) {
                                      reinterpret_cast<void*>(&Hook_QueryPerformanceCounter),
                                      reinterpret_cast<void**>(&g_orig_QPC)),
                        std::memory_order_release);
-    g_iat_si_ok.store(from_main_thread, std::memory_order_release);
-    if (from_main_thread) {
-        LoadEarlyPluginsOnce();
-    } else {
-        g_bootstrap_failed.store(true, std::memory_order_release);
-        g_last_boot_result.store(YSX_CORE_BOOT_INVALID_PHASE, std::memory_order_release);
-    }
+    LoadEarlyPluginsOnce();
     StartModOverlay();
     return g_last_boot_result.load(std::memory_order_acquire);
 }
 
 void ShutdownModManager() {
-    // Minimal safe teardown: detach callbacks and VFS snapshots without invoking
+    // Minimal safe teardown: detach callbacks, services, and VFS snapshots without invoking
     // third-party plugin shutdown hooks or FreeLibrary during process exit.
     {
         std::lock_guard<std::mutex> lock(g_present_cb_mtx);
@@ -2949,6 +4297,10 @@ void ShutdownModManager() {
         std::lock_guard<std::mutex> slock(g_vfs_snap_mtx);
         g_vfs_index_snap.reset();
         g_vfs_index_count.store(0, std::memory_order_release);
+    }
+    {
+        std::lock_guard<std::mutex> svlk(g_services_mtx);
+        g_services.clear();
     }
     HANDLE evt = g_early_done_evt;
     g_early_done_evt = nullptr;
@@ -2973,7 +4325,7 @@ void DetectGameLangFromVfsPath(const char* local_path) {
     }
 }
 
-bool ResolveUnifiedVfsPath(const char* local_path, int mode, char* out_rel_path, size_t out_cap) {
+bool ResolveUnifiedVfsPath(const char* local_path, int mode, char* out_rel_path, size_t out_cap, std::string* provider) {
     if (!local_path || !local_path[0] || !out_rel_path || out_cap == 0) {
         return false;
     }
@@ -3047,12 +4399,14 @@ bool ResolveUnifiedVfsPath(const char* local_path, int mode, char* out_rel_path,
                         (ovr_cand.priority > r.priority) ||
                         (ovr_cand.priority == r.priority && _stricmp(ovr_cand.mod_id.c_str(), r.mod_id.c_str()) < 0);
                     if (ovr_beats_resolver) {
+                        if (provider) *provider = ovr_cand.mod_id;
                         std::snprintf(out_rel_path, out_cap, "%s", ovr_cand.rel_path.c_str());
                         return true;
                     }
                 }
                 out_rel_path[0] = '\0';
                 if (r.cb(local_path, mode, out_rel_path, out_cap) != 0 && out_rel_path[0] != '\0') {
+                    if (provider) *provider = r.mod_id;
                     return true;
                 }
             }
@@ -3060,6 +4414,7 @@ bool ResolveUnifiedVfsPath(const char* local_path, int mode, char* out_rel_path,
     }
 
     if (has_ovr) {
+        if (provider) *provider = ovr_cand.mod_id;
         std::snprintf(out_rel_path, out_cap, "%s", ovr_cand.rel_path.c_str());
         return true;
     }
