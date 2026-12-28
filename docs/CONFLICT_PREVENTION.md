@@ -8,7 +8,7 @@
 
 1. **禁止手动填写数值编号**：事件 ID、地图 Area ID、自定义道具 ID、自定义语言枚举均由 Core 统一自动分配并持久化映射，消除跨 MOD 撞号。
 2. **显式拒绝而非静默覆盖**：对二进制补丁区间、热键绑定、服务名、地图名、`.scpp` 脚本函数哈希、`.scene` 追加 Actor 名等独占资源，跨 MOD 冲突时立即拒绝并输出结构化诊断日志。
-3. **按 `mod_id` 生命周期自动回收**：MOD 卸载或禁用时，宿主与各核心服务按 `mod_id` 统一回收其代码补丁声明、热键绑定、服务注册及世界补丁。
+3. **区分热切换与资源清理**。普通开关改变生效状态，禁用后不分发热键。初始化失败或移除等路径由 `CleanupModHostResources` 清理宿主登记。释放区间声明不负责还原插件已写入的代码。
 4. **命名空间隔离**：自定义持久化状态（Flag / 变量）按 `mod_id` 隔离存储，避免直接抢占原版全局 Flag/Work 编号。
 
 ---
@@ -19,8 +19,8 @@
 | --- | --- | --- | --- |
 | 自定义道具 ID | `core_ui` | `>= 0x90000001` | 运行时由 `core_ui` 管理 |
 | 自定义语言枚举 | `mod_manager` | `>= orig_max + 1`（如 `zh_cn` → `7`） | 由宿主语言表动态分配 |
-| 自定义事件 ID (`event_id`) | `core_world` | `>= 10000`（避开原版并集与保留值） | `YsX PN Mod\config\world_id_registry.ini` (`[event]`) |
-| 自定义地图 Area ID (`area_id`) | `core_world` | `>= 250`（避开原版并集与保留值） | `YsX PN Mod\config\world_id_registry.ini` (`[area]`) |
+| 自定义事件 ID (`event_id`) | `core_world` | `>= 10000`（避开原版并集与保留值） | `YsX PN Mod\config\registration.ini`（原事件编号可从旧注册表导入） |
+| 自定义地图 Area ID (`area_id`) | `core_world` | `>= 250`（避开原版并集与保留值） | `YsX PN Mod\config\registration.ini`（原地图编号可从旧注册表导入） |
 
 ### `world_patch.ini` 与 `.scpp` 符号重定位
 
@@ -141,12 +141,9 @@ void (*unregister_hotkeys_by_mod)(const char* mod_id);
 
 ## 5. 低优先级防护（Low）
 
-### L1：`core_ui` HUD 图层 `z_order` 确定性排序与碰撞诊断
+### L1 · HUD 排序和注销
 
-- `plugins/core_ui/plugin.cpp` 在渲染 HUD 图层时使用 `std::stable_sort`，按 `(z_order ASC, mod_id ASC)` 保证跨会话渲染顺序确定。
-- 在 `Svc_RegisterHudLayer` 中，若新注册的图层与其它 MOD 已注册图层拥有相同的 `z_order`，输出 `[HUD_ZORDER_COLLISION]` 诊断日志，提示开发者调整层级。
-
----
+[图层注册实现](../plugins/core_ui/hud_layers.inc) 在插入时按 `z_order` 升序、`mod_id` 忽略大小写升序排列。同一所有者的同层图层保留注册顺序。相同层级可共存。注销取消旧快照中尚未执行的图层，跨线程等待当前回调结束。禁止回调同步等待注销线程。
 
 ## 6. 冲突日志代码速查表
 
@@ -158,15 +155,19 @@ void (*unregister_hotkeys_by_mod)(const char* mod_id);
 | `HOTKEY_CONFLICT` | `mod_manager` | 拒绝 | 申请宿主保留键 `VK_F8`，或与其它 MOD 绑定相同 `(vk, modifiers)` |
 | `SVC_CONFLICT` | `mod_manager` | 拒绝 | 两个 MOD 注册了相同的服务名 |
 | `CONFIG_ERROR` | `core_world` | 拒绝 | `world_patch.ini` 中手动填写了 `event_id` / `area_id` 或缺少必填字段 |
-| `STABLE_ID_CONFLICT` | `core_world` | 拒绝 | `world_id_registry.ini` 中持久化的稳定 ID 已被占用，拒绝静默改号 |
+| `STABLE_ID_CONFLICT` | `core_world` | 拒绝 | 已登记的稳定 ID 已被占用，拒绝静默改号 |
 | `MAP_NAME_CONFLICT` | `core_world` | 拒绝 | 两个 MOD 声明了相同的 `map_name` 或 `minimap_name` |
 | `SCPP_FUNC_CONFLICT` | `core_world` | 拒绝 | 两个 MOD 向同一脚本注入了相同函数哈希（`nhash`） |
 | `SCENE_ACTOR_CONFLICT` | `core_world` | 拒绝 | 两个 MOD 在同一场景中追加了同名 Actor |
 | `SCENE_DISABLE_CONFLICT` | `core_world` | 告警 | 多个 MOD 在同一场景禁用了同一原版 Actor（允许继续合并） |
-| `HUD_ZORDER_COLLISION` | `core_ui` | 提示 | 两个 MOD 注册了相同 `z_order` 的 HUD 图层（按 `mod_id` 顺序稳定渲染） |
+| `HUD_CALLBACK_EXCEPTION` | ui_core | 禁用该层 | HUD 回调抛出 C++ 异常 |
+| `MISSING_SERVICE` | mod_manager | 初始化失败 | 核心模块返回成功但没有提供合格的主服务 |
+| `SLOT_UNAVAILABLE` | character_core | 跳过整包 | 槽位缺文件或已被更高排序的包占用 |
 
 ---
 
-## 7. 后续规划：人物 / 怪物独立 SDK（`core_chara`）
+## 7. 角色资源归属
 
-角色与怪物类 MOD 涉及模型编号（如 `c9010`）、`chr_id` 槽位、动画/语音资产映射及战斗参数表，数据结构与世界脚本/场景不同。该部分将在后续独立抽取为 `core_chara` SDK，同样遵循「纯 Core 自动分配 + 符号名引用 + 跨 MOD 冲突检测」原则。
+`character_core` 已实现替换槽位和独立角色路由。按优先级降序处理，优先级相同时按规范化 ID 升序处理。声明槽位的角色包若有任一槽位不可用，跳过整包，防止贴图混入。没有声明槽位的独立包仍需通过资源与发布状态检查。角色路由与怪物战斗参数属于不同能力。
+
+[内容服务](CONTENT_SERVICES.md) · [审计记录](CODE_AUDIT_1_9.md) · [文档导航](README.md)

@@ -26,8 +26,8 @@ inline bool IsReadable(const void* ptr, size_t len) {
                      p == PAGE_WRITECOPY || p == PAGE_EXECUTE_WRITECOPY);
     if (!ok) return false;
     const auto start = reinterpret_cast<uintptr_t>(ptr);
-    const auto region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return start + len <= region_end;
+    const auto offset = start - reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    return offset < mbi.RegionSize && len <= mbi.RegionSize - offset;
 }
 
 // Tighten an allocated trampoline page from RWX down to RX and flush instruction cache.
@@ -47,15 +47,21 @@ public:
         std::vector<uint8_t> old_bytes;
         std::vector<uint8_t> new_bytes;
         bool applied = false;
+        DWORD original_protection = 0;
     };
 
-    void Begin() {
+    bool Begin() {
+        if (committed_ || rollback_failed_) return false;
         records_.clear();
-        committed_ = false;
+        return true;
     }
 
     bool StageBytes(const char* name, uintptr_t addr, const uint8_t* bytes, size_t len) {
-        if (!addr || !bytes || len == 0) return false;
+        if (rollback_failed_ || committed_ || !bytes || !IsReadable(reinterpret_cast<const void*>(addr), len)) return false;
+        for (const auto& r : records_) {
+            if (addr >= r.addr ? addr - r.addr < r.old_bytes.size() : r.addr - addr < len)
+                return false;
+        }
         Record r{};
         r.name = name ? name : "";
         r.addr = addr;
@@ -74,50 +80,72 @@ public:
     }
 
     bool ApplyAll() {
+        if (rollback_failed_) return false;
         if (committed_) return true;
+        // Reject stale targets before the first write. Recheck each one during commit.
+        for (const auto& r : records_) {
+            auto p = reinterpret_cast<const void*>(r.addr);
+            if (!IsReadable(p,r.old_bytes.size()) || std::memcmp(p,r.old_bytes.data(),r.old_bytes.size())) return false;
+        }
         for (size_t i = 0; i < records_.size(); ++i) {
-            if (!WriteRaw(records_[i].addr, records_[i].new_bytes.data(), records_[i].new_bytes.size())) {
-                RollbackCount(i);
+            auto& r = records_[i];
+            const void* target = reinterpret_cast<const void*>(r.addr);
+            if (!IsReadable(target, r.old_bytes.size()) ||
+                std::memcmp(target, r.old_bytes.data(), r.old_bytes.size()) != 0 ||
+                !WriteRaw(r, r.new_bytes.data())) {
+                RollbackCount(i+1);
                 return false;
             }
-            records_[i].applied = true;
         }
         committed_ = true;
         return true;
     }
 
-    void Rollback() {
+    bool Rollback() {
         RollbackCount(records_.size());
         committed_ = false;
+        return !rollback_failed_;
     }
+    bool RollbackFailed() const { return rollback_failed_; }
 
     size_t Count() const { return records_.size(); }
 
 private:
-    static bool WriteRaw(uintptr_t addr, const uint8_t* data, size_t len) {
+    static bool WriteRaw(Record& r, const uint8_t* data) {
+        const auto addr = r.addr;
+        const auto len = r.old_bytes.size();
         DWORD old_prot = 0;
         if (!VirtualProtect(reinterpret_cast<void*>(addr), len, PAGE_EXECUTE_READWRITE, &old_prot)) {
             return false;
         }
+        if (!r.applied) r.original_protection = old_prot;
+        r.applied = true;
         std::memcpy(reinterpret_cast<void*>(addr), data, len);
-        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(addr), len);
+        const bool flushed = FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(addr), len)!=FALSE;
         DWORD dummy = 0;
-        VirtualProtect(reinterpret_cast<void*>(addr), len, old_prot, &dummy);
-        return true;
+        const bool restored = VirtualProtect(reinterpret_cast<void*>(addr), len, r.original_protection, &dummy)!=FALSE;
+        return restored && flushed && !std::memcmp(reinterpret_cast<const void*>(addr),data,len);
     }
 
     void RollbackCount(size_t n) {
+        rollback_failed_ = false;
         for (size_t i = n; i > 0; --i) {
             auto& r = records_[i - 1];
             if (r.applied) {
-                WriteRaw(r.addr, r.old_bytes.data(), r.old_bytes.size());
-                r.applied = false;
+                const auto* p=reinterpret_cast<const void*>(r.addr);
+                const size_t len=r.old_bytes.size();
+                // Never overwrite a different owner's intervening change.
+                if (IsReadable(p,len) && (!std::memcmp(p,r.old_bytes.data(),len) ||
+                    !std::memcmp(p,r.new_bytes.data(),len)) && WriteRaw(r,r.old_bytes.data())) {
+                    r.applied=false;
+                } else rollback_failed_=true;
             }
         }
     }
 
     std::vector<Record> records_;
     bool committed_ = false;
+    bool rollback_failed_ = false;
 };
 
 } // namespace ysx_patch

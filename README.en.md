@@ -11,6 +11,8 @@ Built on a **four-layer decoupled architecture**: thin `winmm.dll` proxy bootstr
 
 > **Disclaimer**: This repository contains **only original source code, standalone build scripts, the Python content authoring SDK, and documentation**. It does not include any original game assets, binaries, or third-party localization files.
 
+**EXE compatibility.** The [source candidate](docs/COMPAT_OFFLINE.md) has passed offline checks on one build. Unknown executables disable the save extension. Keep original saves and backups. A new vanilla save can lose mod data. [Plan](docs/SDK_ROADMAP.md) · [Test status](docs/JOINT_TEST.md)
+
 ## v1.9 architecture update
 
 Core ABI v1, plugin API v13, seven services and five optional plugins. [Maintenance guide](docs/AGENT_GUIDE.en.md) · [Progress](PROGRESS.en.md) · [Python SDK](sdk/python/README.md) · [Saved items](sdk/ysx_saved_item.md)
@@ -25,7 +27,7 @@ YsX-PN-Mod-Manger/
 │   ├── ysx_core_abi.h          # Standalone Core ABI v1 (YsXCore_GetABIVersion / YsXCore_BootstrapV1 / YsXCore_Shutdown)
 │   ├── ysx_mod_plugin.h        # Standalone Plugin C ABI (YsXModHostAPI v13: service registry, effective mod enum, lang registry)
 │   ├── ysx_ui_service.h        # Shared UI Service C ABI ("ysx.ui" v1: native Item Menu MOD tab + shared DX11 2D HUD)
-│   ├── ysx_world_service.h     # Shared World Service C ABI ("ysx.world" v1: event/map/script/scene conflict-free merging)
+│   ├── ysx_world_service.h     # Shared World Service C ABI ("ysx.world" v2: event/map/script/scene merging with conflict checks)
 │   ├── ysx_patch_transaction.h # Header-only atomic patch transaction (PatchTransaction / PAGE_GUARD read check / RX tightening)
 │   ├── ysx_overlay_quad.h      # Header-only D3D11 overlay utility (QuadPipeline / dynamic texture / D3D11StateGuard)
 │   └── python/                 # Python Content Authoring SDK (ysx_content_sdk: tbl / scp / scene / mod_builder)
@@ -67,15 +69,17 @@ YsX-PN-Mod-Manger/
 └── README.en.md                # Project README (English)
 ```
 
+The runtime host lives in `YsX PN Mod/mods/mod_manager/`. The seven services live in `YsX PN Mod/core_mod/<id>/`. For example, `plugins/core_world` builds the service installed as `core_mod/world_core`. Packaging the framework does not assemble both asset distributions.
+
 ## Key Features
 
 - **Four-Layer Decoupled Architecture & Core ABI v1 (v1.9 Baseline)**
   - `winmm.dll` has zero graphics/UI/Shell imports (`kernel32.dll` only), uses `INIT_ONCE` for race-free real `winmm.dll` loading, forwards all 29 exports, bootstraps `mod_manager\plugin.dll` synchronously on the main thread during `GetStartupInfoW`, and writes a fresh `bootstrap.log` on every launch.
-  - Both the core host (`mod_manager`) and core service MODs (`type=service`, i.e., `core_ui` and `core_world`) are locked always-enabled and cannot be disabled via `F8` or `mods.cfg`.
+  - Both the core host (`mod_manager`) and core service MODs (seven services under `core_mod/`) are locked always-enabled and cannot be disabled via `F8` or `mods.cfg`.
 - **Service Registry & Plugin SDK API v13**
   - Exposes `register_service`, `get_service`, `unregister_services_by_mod`, and `enumerate_effective_mods` so plugins communicate through versioned C ABI service tables with owner isolation and active-state checks.
-  - `core_ui` (`"ysx.ui"` v1) manages the native 6th Item Menu `MOD` tab (atomic `PatchTransaction` + rollback on failure) and a shared DX11 2D HUD renderer (lock-free snapshot dispatch + drain-on-shutdown).
-  - `core_world` (`"ysx.world"` v1) dynamically merges `t_event.tbl`, `t_map_info.tbl`, relocatable `#scp` patches (`.scpp`), and `.scene` JSONs using **revision-guarded rebuilds, `gen_<N>` generational transactional publishing, explicit ID conflict rejection, and language-aware base file resolution**.
+  - `core_ui` (`"ysx.ui"` v1) manages the native 6th Item Menu `MOD` tab (atomic `PatchTransaction` + rollback on failure) and a shared DX11 2D HUD renderer (serialized frames and cancellation of unregistered layers).
+  - `core_world` (`"ysx.world"` v2) dynamically merges `t_event.tbl`, `t_map_info.tbl`, relocatable `#scp` patches (`.scpp`), and `.scene` JSONs using **revision-guarded rebuilds, `gen_<N>` generational transactional publishing, explicit ID conflict rejection, and language-aware base file resolution**.
 - **Unified Priority VFS, Dependency Graph & Serialized Toggle Dispatcher**
   - Hooks `FileStream::Open` and arbitrates `override/` files and plugin VFS resolvers by `(priority DESC, mod_id ASC)` with multi-language prefix fallback (`table_eng/jp/fre/ger/spa`, `script_*`, `ui_*`) and cross-language conflict auditing.
   - Kahn topological load order, cycle detection, `g_dep_gen` mid-batch abort on dependency failure, and a 4-state background reconcile scheduler (`Idle / Scheduled / Running / RunningPending`).

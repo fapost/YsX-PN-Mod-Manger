@@ -17,6 +17,61 @@ class TblHeader:
     entry_cnt: int
 
 
+def inspect_shop(path: Path, items: Path | None = None) -> dict:
+    """Read S1 candidate references only. No inferred prices, grants or contiguous product ranges."""
+    def load(source, layout):
+        try:
+            table = TblPatcher(source)
+        except struct.error as exc:
+            raise ValueError(f'{source}: truncated TBL header') from exc
+        count = struct.unpack_from('<I', table.orig, 4)[0]
+        if count != len(layout) or set(table.headers) != layout.keys():
+            raise ValueError(f'{source}: unsupported subtable layout')
+        end = 8 + 80 * count
+        for header in sorted(table.headers.values(), key=lambda h: h.data_off):
+            start = header.data_off
+            if header.entry_size != layout[header.name] or start < end:
+                raise ValueError(f'{source}: {header.name} unexpected stride or overlapping data')
+            end = start + header.entry_size * header.entry_cnt
+            if end > len(table.orig):
+                row = max(0, (len(table.orig) - start) // header.entry_size)
+                raise ValueError(f'{source}: {header.name}[{row}] outside file')
+        return table
+
+    def column(table, name, offset):
+        header = table.headers[name]
+        for row in range(header.entry_cnt):
+            pos = header.data_off + row * header.entry_size + offset
+            yield struct.unpack_from('<I', table.orig, pos)[0]
+
+    shop = load(path, {'ShopInfo': 32, 'ProductInfo': 96, 'ShopNameInfo': 24})
+    shops = set()
+    issues = []
+    for row, key in enumerate(column(shop, 'ShopInfo', 0)):
+        if key in shops:
+            issues.append(dict(table='ShopInfo', row=row, offset=0, value=key, reason='duplicate_candidate'))
+        shops.add(key)
+    referenced = set()
+    for row, key in enumerate(column(shop, 'ProductInfo', 4)):
+        if key not in shops:
+            issues.append(dict(table='ProductInfo', row=row, offset=4, value=key, reason='unresolved_shop'))
+        referenced.add(key)
+    checked = None
+    if items is not None:
+        item_table = load(items, {'ItemTableData': 176})
+        ids = set(column(item_table, 'ItemTableData', 0))
+        checked = 0
+        for row, key in enumerate(column(shop, 'ProductInfo', 72)):
+            if key == 0xffffffff:
+                continue
+            checked += 1
+            if key not in ids:
+                issues.append(dict(table='ProductInfo', row=row, offset=72, value=key, reason='unresolved_candidate'))
+    return dict(source=str(path), items=str(items) if items is not None else None, evidence='S1_candidates',
+                counts={name: h.entry_cnt for name, h in shop.headers.items()},
+                unreferenced_shops=sorted(shops - referenced), item_candidates_checked=checked, issues=issues)
+
+
 class TblPatcher:
     """
     Zero-pointer-shift #TBL editor.

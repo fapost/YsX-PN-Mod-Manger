@@ -4,11 +4,13 @@
 
 > Audience: AI Agents and developers maintaining, debugging, extending, or packaging the framework.
 > Target Game: Steam *Ys X: Proud Nordics* (NIS America edition).
-> Last Updated: 2026-12-25 (v1.9 / Core ABI v1 / Plugin SDK API v13 / 7 Core Services)
+> Maintenance baseline v1.9 · Core ABI v1 · Plugin API v13 · seven core services
 
 ## Maintenance entry point
 
-The current gameplay acceptance pass is complete. See [progress](../PROGRESS.en.md) and the [acceptance record](JOINT_TEST.md). The original 65 checks are historical. Retest affected features when behavior changes. Arena, White Cat and the temporary F9 binding are development references under tests/reference. Runtime builds scan plugins only.
+Start with [progress](../PROGRESS.en.md), [audit findings](CODE_AUDIT_1_9.md), [acceptance](JOINT_TEST.md) and the [next steps](SDK_ROADMAP.md). Previous gameplay results apply to earlier builds. Changes since the audit baseline need R1–R5. Exclude arena, White Cat and the temporary F9 entry from runtime releases and live checks.
+
+Some features use pattern scans. VFS still assumes function layout and save_core requires a particular EXE stamp, image size and fixed offsets. Keep the compatibility checks. A unique match alone cannot verify object layout or save safety.
 
 - Start with bootstrap.log, then chs_mod.log. The host lives in mods/mod_manager and seven services live in core_mod.
 - Preserve ABI layout. Check the size and pointer before using optional API v13 fields. See sdk/ysx_optional_api.h.
@@ -24,6 +26,18 @@ Run from the repository root in an x64 Visual Studio Developer Command Prompt wi
 python scripts/package_cpp_sdk.py release/YsX-Common-CPP-SDK.zip
 cl /nologo /std:c++17 /EHsc /utf-8 /Isdk tests/saved_item_state_test.cpp
 saved_item_state_test.exe
+```
+
+### Offline verification before deployment
+
+Run from an x64 Visual Studio developer shell in the repository root. Use a fresh staging directory for every run. Core staging checks do not exercise the game.
+
+```powershell
+.\scripts\build.ps1
+.\tests\run_state_tests.cmd
+$stage = Join-Path $env:TEMP ("ysx-check-" + [guid]::NewGuid())
+.\scripts\stage.ps1 -StageDir $stage -SrcBuild "$PWD\build"
+python .\scripts\verify.py --game-dir $stage --build-dir .\build --mode core
 ```
 
 ## 1. Hard Invariants
@@ -43,8 +57,8 @@ saved_item_state_test.exe
 3. **Serialized Toggle Dispatcher & Dependency Abort (`src/mod_manager.cpp`)**: Dispatches `OnToggle` off-lock in topological order (disable reverse, enable forward), aborts remaining enables in a batch when `g_dep_gen` bumps on an upstream `FAILED` report, and recovers `ReconcileFallbackThread` via `g_reconcile_thread_active`. `EnsureD3DResources` tracks DX11 device recreation per frame.
 4. **Shared Atomic Patch & Memory Safety (`sdk/ysx_patch_transaction.h`)**: `ysx_patch::IsReadable` excludes `PAGE_GUARD | PAGE_NOACCESS`; `ysx_patch::TightenExecPage` drops trampolines to `PAGE_EXECUTE_READ`; `ysx_patch::PatchTransaction` provides atomic commit & rollback.
 5. **Dynamic Language Registry (`src/lang_registry.cpp`)**: Allocates custom language enums dynamically from `orig_max + 1` with tombstone revocation (`revoked = true`), patching 0 bytes when no language plugin registers.
-6. **Core UI (`plugins/core_ui/plugin.cpp`, `"ysx.ui"` v1)**: Atomic 6-patch native Item Menu `MOD` tab with rollback on service registration failure, strict `mod_id` ownership on updates, refuses registration when degraded, and lock-free snapshot HUD Present dispatch with drain-on-shutdown.
-7. **Core World (`plugins/core_world/plugin.cpp`, `"ysx.world"` v1)**: Runtime multi-MOD merger for `t_event.tbl`, `t_map_info.tbl`, relocatable `#scp` (`.scpp`), and `.scene` JSONs. Uses `g_registry_rev` / `g_built_rev`, generational `cache\core_world\gen_<N>\` transactional publishing (`CACHE_ROLLBACK` preserves previous generation on failure), explicit ID conflict rejection, active-owner filtering via `enumerate_effective_mods`, and language-aware base resolution.
+6. **Core UI (`plugins/core_ui/plugin.cpp`, `"ysx.ui"` v1)**: Atomic 6-patch native Item Menu `MOD` tab with rollback on service registration failure, strict `mod_id` ownership on updates, refuses registration when degraded, and serialized HUD rendering. The registry lock is released before callbacks. Removal cancels queued layers and waits for an active callback on another thread.
+7. **Core World (`plugins/core_world/plugin.cpp`, `"ysx.world"` v2)**: Runtime multi-MOD merger for `t_event.tbl`, `t_map_info.tbl`, relocatable `#scp` (`.scpp`), and `.scene` JSONs. Uses `g_registry_rev` / `g_built_rev`, generational `cache\core_world\<session>\gen_<N>\` transactional publishing (`CACHE_ROLLBACK` preserves previous generation on failure), explicit ID conflict rejection, active-owner filtering via `enumerate_effective_mods`, and language-aware base resolution.
 
 ## 3. Runbook
 

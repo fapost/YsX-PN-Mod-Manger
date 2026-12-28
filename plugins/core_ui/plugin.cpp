@@ -26,6 +26,9 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
+#include <memory>
+#include <condition_variable>
+#include <chrono>
 #include <string>
 #include <vector>
 
@@ -257,6 +260,7 @@ void PopulateEntryFromDesc(ModItemEntry& dst, const YsXModItemDesc& desc) {
     dst.subtitle    = desc.subtitle_utf8 ? desc.subtitle_utf8 : "";
     dst.description = desc.description_utf8 ? desc.description_utf8 : "";
     dst.on_confirm  = desc.on_confirm;
+    if (!dst.on_confirm) dst.usable = false;
     dst.user_data   = desc.user_data;
 }
 
@@ -545,14 +549,14 @@ bool NoTarget(void* page) {
 Byte* manager(){
     return api.game && *api.game ? *api.game+0x1D168 : nullptr;
 }
-Byte* findMenu(Byte* mgr){
+Byte* findMenu(Byte* mgr, int wanted=menuId){
     if(!mgr)return nullptr;
     for(int off:{0,0x18}){
         const auto& list=at<GameDynArray>(mgr,off);
         auto entries=static_cast<Byte**>(list.data);
         if(!entries || list.size>list.cap)continue;
         for(size_t i=0;i<list.size;i++)
-            if(entries[i] && at<int>(entries[i],0x2C8)==menuId)return entries[i];
+            if(entries[i] && at<int>(entries[i],0x2C8)==wanted)return entries[i];
     }
     return nullptr;
 }
@@ -601,7 +605,8 @@ void Input(void* page,float dt){
     }
     if(!cb)return;
     LogInfo("ITEM_USE","Use confirmed.");
-    cb(request.id,user);
+    try { cb(request.id,user); }
+    catch (...) { LogWarn("ITEM_CONFIRM_EXCEPTION","Item callback threw."); return; }
     if(g_items_revision.load()!=request.revision)Hook_MenuItem_RebuildTabContent(page,1,0);
 }
 bool bind(uintptr_t confirm){
@@ -650,7 +655,7 @@ bool InstallEmptyShopGuard() {
     constexpr uint8_t expected[] = {0x48,0x8B,0x4D,0xD7,0x48,0x85,0xC9,0x74,0x05};
     if (!ysx_patch::IsReadable(cleanup, sizeof expected) ||
         std::memcmp(cleanup, expected, sizeof expected)) return false;
-    g_empty_shop_tx.Begin();
+    if (!g_empty_shop_tx.Begin()) return false;
     auto redirectZero = [&](const char* name, int offset) {
         auto* branch = reinterpret_cast<const uint8_t*>(cleanup_branch + offset);
         if (branch[0] != 0x74 || offset + 2 + branch[1] != 0x40) return false;
@@ -757,7 +762,7 @@ bool InstallModItemTabHooks() {
     setup_stub[13] = 0xFF; setup_stub[14] = 0xE0;
     ysx_patch::TightenExecPage(setup_stub, 32);
 
-    g_item_tab_tx.Begin();
+    if (!g_item_tab_tx.Begin()) return false;
 
     const int64_t setup_rel = reinterpret_cast<int64_t>(setup_stub) - static_cast<int64_t>(setup_call_addr + 5);
     if (setup_rel < INT32_MIN || setup_rel > INT32_MAX) return false;
@@ -791,7 +796,7 @@ bool InstallModItemTabHooks() {
     }
 
     if (!g_item_tab_tx.ApplyAll()) {
-        LogWarn("ITEM_TAB_APPLY_FAIL", "Atomic MenuItem MOD tab patch failed and rolled back cleanly.");
+        LogWarn("ITEM_TAB_APPLY_FAIL", g_item_tab_tx.RollbackFailed() ? "Rollback incomplete. Restart required." : "MenuItem transaction rejected or restored.");
         return false;
     }
 
@@ -806,7 +811,7 @@ int Svc_IsModItemTabAvailable() {
 
 uint32_t Svc_RegisterModItem(const YsXModItemDesc* desc) {
     if (!g_item_tab_installed.load(std::memory_order_acquire)) return 0;
-    if (!desc || desc->struct_size < sizeof(YsXModItemDesc)) return 0;
+    if (!desc || desc->struct_size < sizeof(YsXModItemDesc) || !desc->mod_id || !*desc->mod_id) return 0;
     std::lock_guard<std::mutex> lk(g_items_mtx);
     if (g_next_item_id == 0xFFFFFFFFu) return 0;
     ModItemEntry entry{};
@@ -822,14 +827,14 @@ int Svc_UpdateModItem(uint32_t item_id, const YsXModItemDesc* desc) {
     std::lock_guard<std::mutex> lk(g_items_mtx);
     for (auto& it : g_mod_items) {
         if (it.item_id == item_id) {
-            // Enforce strict owner isolation: require matching non-empty mod_id whenever item has an owner.
-            if (!it.mod_id.empty() &&
-                (!desc->mod_id || !desc->mod_id[0] || _stricmp(it.mod_id.c_str(), desc->mod_id) != 0)) {
-                return 0;
-            }
-            const std::string preserved_mod_id = it.mod_id;
-            PopulateEntryFromDesc(it, *desc);
-            it.mod_id = preserved_mod_id;
+            if (!desc->mod_id || _stricmp(it.mod_id.c_str(), desc->mod_id)) return 0;
+            ModItemEntry next{};
+            next.item_id = item_id;
+            next.usable = it.usable;
+            next.unread = it.unread;
+            PopulateEntryFromDesc(next, *desc);
+            next.mod_id = it.mod_id;
+            it = std::move(next);
             g_items_revision.fetch_add(1, std::memory_order_release);
             return 1;
         }
@@ -869,26 +874,7 @@ void Svc_UnregisterModItemsByMod(const char* mod_id) {
 // Part 2: Shared D3D11 2D Overlay Surface & Z-Ordered HUD Layer Manager
 // ============================================================================
 
-struct HudLayerEntry {
-    uint32_t layer_id = 0;
-    std::string mod_id;
-    int32_t z_order = 0;
-    YsXUi_HudRender_Fn on_render = nullptr;
-    void* user_data = nullptr;
-};
-
-SRWLOCK g_hud_lock = SRWLOCK_INIT;
-std::vector<HudLayerEntry> g_hud_layers;
-uint32_t g_next_layer_id = 1;
-std::atomic<DWORD> g_present_tid{0};
-std::atomic<int> g_in_present_callbacks{0};
-
-void WaitForPresentCallbacksDrain() {
-    if (GetCurrentThreadId() == g_present_tid.load(std::memory_order_acquire)) return;
-    for (int i = 0; i < 200 && g_in_present_callbacks.load(std::memory_order_acquire) > 0; ++i) {
-        Sleep(1);
-    }
-}
+#include "hud_layers.inc"
 
 struct SharedRenderer {
     ID3D11Device* dev = nullptr;
@@ -1053,68 +1039,6 @@ bool AllocSurfaceCpu(YsXUiSurface* s, int w, int h) {
     return true;
 }
 
-uint32_t Svc_RegisterHudLayer(const YsXUiHudLayerDesc* desc) {
-    if (!desc || desc->struct_size < sizeof(YsXUiHudLayerDesc) || !desc->on_render) return 0;
-    std::string z_conflict_owner;
-    AcquireSRWLockExclusive(&g_hud_lock);
-    const std::string req_mod = desc->mod_id ? desc->mod_id : "";
-    for (const auto& existing : g_hud_layers) {
-        if (existing.z_order == desc->z_order && _stricmp(existing.mod_id.c_str(), req_mod.c_str()) != 0) {
-            z_conflict_owner = existing.mod_id;
-            break;
-        }
-    }
-    const uint32_t assigned = g_next_layer_id++;
-    HudLayerEntry e{};
-    e.layer_id = assigned;
-    e.mod_id = req_mod;
-    e.z_order = desc->z_order;
-    e.on_render = desc->on_render;
-    e.user_data = desc->user_data;
-    g_hud_layers.push_back(std::move(e));
-    std::stable_sort(g_hud_layers.begin(), g_hud_layers.end(),
-                     [](const HudLayerEntry& a, const HudLayerEntry& b) {
-                         if (a.z_order != b.z_order) return a.z_order < b.z_order;
-                         return _stricmp(a.mod_id.c_str(), b.mod_id.c_str()) < 0;
-                     });
-    ReleaseSRWLockExclusive(&g_hud_lock);
-    if (!z_conflict_owner.empty() && g_api && g_api->log_info) {
-        char buf[192]{};
-        std::snprintf(buf, sizeof(buf),
-                      "HUD layer z_order=%d from '%s' matches '%s'; deterministic order=(z_order ASC, mod_id ASC).",
-                      desc->z_order, req_mod.c_str(), z_conflict_owner.c_str());
-        g_api->log_info("CORE_UI", "HUD_ZORDER_COLLISION", buf);
-    }
-    return assigned;
-}
-
-int Svc_UnregisterHudLayer(uint32_t layer_id) {
-    if (layer_id == 0) return 0;
-    AcquireSRWLockExclusive(&g_hud_lock);
-    const auto old_sz = g_hud_layers.size();
-    g_hud_layers.erase(
-        std::remove_if(g_hud_layers.begin(), g_hud_layers.end(),
-                       [layer_id](const HudLayerEntry& e) { return e.layer_id == layer_id; }),
-        g_hud_layers.end());
-    const int removed = (g_hud_layers.size() != old_sz) ? 1 : 0;
-    ReleaseSRWLockExclusive(&g_hud_lock);
-    if (removed) WaitForPresentCallbacksDrain();
-    return removed;
-}
-
-void Svc_UnregisterHudLayersByMod(const char* mod_id) {
-    if (!mod_id || !mod_id[0]) return;
-    AcquireSRWLockExclusive(&g_hud_lock);
-    const auto old_sz = g_hud_layers.size();
-    g_hud_layers.erase(
-        std::remove_if(g_hud_layers.begin(), g_hud_layers.end(),
-                       [mod_id](const HudLayerEntry& e) { return _stricmp(e.mod_id.c_str(), mod_id) == 0; }),
-        g_hud_layers.end());
-    const bool removed = (g_hud_layers.size() != old_sz);
-    ReleaseSRWLockExclusive(&g_hud_lock);
-    if (removed) WaitForPresentCallbacksDrain();
-}
-
 YsXUiSurface* Svc_CreateSurface(int width, int height) {
     auto* s = new YsXUiSurface{};
     if (!AllocSurfaceCpu(s, width, height)) {
@@ -1270,40 +1194,31 @@ int Svc_SurfacePresent(const YsXUiRenderContext* ctx, YsXUiSurface* surface,
 }
 
 #include "item_image.inc"
+#include "save_prompt.inc"
 void OnSharedPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw, int ch) {
     if (!swapchain_ptr || !device_ptr || !context_ptr || cw <= 0 || ch <= 0) return;
 
-    std::vector<HudLayerEntry> layers;
-    AcquireSRWLockShared(&g_hud_lock);
-    if (g_hud_layers.empty() && GetTickCount64()>=image::until.load()) {
-        ReleaseSRWLockShared(&g_hud_lock);
-        return;
-    }
-    layers = g_hud_layers;
-    g_present_tid.store(GetCurrentThreadId(), std::memory_order_release);
-    g_in_present_callbacks.fetch_add(1, std::memory_order_acq_rel);
-    ReleaseSRWLockShared(&g_hud_lock);
+    if (g_present_tid.load() == GetCurrentThreadId()) return;
+    std::unique_lock<std::mutex> frame(g_frame_lock, std::try_to_lock);
+    if (!frame || g_stopping) return;
+    save_prompt::pump();
+    auto layers = HudSnapshot();
+    if (layers.empty() && GetTickCount64() >= image::until.load()) return;
 
-    auto finish_present = [&]() {
-        g_in_present_callbacks.fetch_sub(1, std::memory_order_acq_rel);
-    };
 
     auto* sc  = static_cast<IDXGISwapChain*>(swapchain_ptr);
     auto* dev = static_cast<ID3D11Device*>(device_ptr);
     if (!EnsureSharedRenderer(dev)) {
-        finish_present();
         return;
     }
 
     ID3D11Texture2D* back = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
     if (FAILED(sc->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void**>(&back))) || !back) {
-        finish_present();
         return;
     }
     if (FAILED(dev->CreateRenderTargetView(back, nullptr, &rtv)) || !rtv) {
         back->Release();
-        finish_present();
         return;
     }
 
@@ -1326,18 +1241,20 @@ void OnSharedPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, i
     rctx.d3d11_device  = device_ptr;
     rctx.d3d11_context = context_ptr;
 
-    g_renderer.frame_rtv = rtv;
-    for (const auto& layer : layers) {
-        if (layer.on_render) {
-            layer.on_render(&rctx, layer.user_data);
+    struct ReleaseFrame {
+        ID3D11RenderTargetView* view;
+        ID3D11Texture2D* buffer;
+        ~ReleaseFrame() {
+            g_present_tid.store(0, std::memory_order_release);
+            g_renderer.frame_rtv = nullptr;
+            view->Release();
+            buffer->Release();
         }
-    }
+    } release{rtv, back};
+    g_renderer.frame_rtv = rtv;
+    g_present_tid.store(GetCurrentThreadId(), std::memory_order_release);
+    for (const auto& layer : layers) DispatchHudLayer(layer, &rctx);
     image::overlay(rctx);
-    g_renderer.frame_rtv = nullptr;
-
-    rtv->Release();
-    back->Release();
-    finish_present();
 }
 
 const YsXUiServiceV1 g_ui_service = {
@@ -1360,16 +1277,21 @@ const YsXUiServiceV1 g_ui_service = {
     &Svc_SurfacePresent,
     &Svc_SetItemNew,
     &Svc_SetItemUsable,
+    nullptr, // Retired two-step prompt. Older clients use the host confirmation.
+    &save_prompt::confirm,
 };
 
 } // namespace
 
 extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
-    if (!api) return 0;
+    g_stopping = false;
+    save_prompt::mainThread = GetCurrentThreadId();
+    if (!api || api->struct_size < offsetof(YsXModHostAPI, unregister_services_by_mod)
+                              + sizeof(api->unregister_services_by_mod)) return 0;
     g_api = api;
 
     if (api->api_version < 9u ||
-        api->struct_size < offsetof(YsXModHostAPI, register_service) + sizeof(api->register_service) ||
+        !api->mod_id || !api->unregister_services_by_mod ||
         !api->register_service) {
         LogWarn("OLD_HOST", "Core UI requires Host API >= v9 (Service Registry).");
         return 0;
@@ -1381,6 +1303,7 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
     }
 
     const bool item_tab_ok = InstallModItemTabHooks();
+    if (g_item_tab_tx.RollbackFailed()) return 0;
     if (!item_tab_ok && api->report_status) {
         api->report_status(api->mod_id, YSX_MOD_STATUS_DEGRADED, "道具MOD页签未就绪");
     }
@@ -1389,19 +1312,23 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
         api->register_present_callback(api->mod_id, &OnSharedPresent);
     }
 
-    if (!api->register_service(api->mod_id, YSX_UI_SERVICE_NAME, YSX_UI_SERVICE_VERSION, &g_ui_service) ||
-        !api->register_service(api->mod_id, "ysx.item_image", 1, &image::service)) {
-        if(api->unregister_services_by_mod)api->unregister_services_by_mod(api->mod_id);
+    const bool registered =
+        api->register_service(api->mod_id, YSX_UI_SERVICE_NAME, YSX_UI_SERVICE_VERSION, &g_ui_service) &&
+        api->register_service(api->mod_id, "ysx.item_image", 1, &image::service);
+    const bool shop_ok = registered && InstallEmptyShopGuard();
+    if (!registered || (!shop_ok && g_empty_shop_tx.RollbackFailed())) {
+        if (registered) LogWarn("ROLLBACK_FAILED", "Shop restore incomplete. Restart required.");
+        else LogWarn("SVC_FAIL", "Failed to register UI services.");
+        api->unregister_services_by_mod(api->mod_id);
         if (api->register_present_callback) api->register_present_callback(api->mod_id, nullptr);
         if (item_tab_ok) {
-            g_item_tab_tx.Rollback();
+            if (!g_item_tab_tx.Rollback()) LogWarn("ROLLBACK_FAILED", "MenuItem restore incomplete. Restart required.");
             g_item_tab_installed.store(false, std::memory_order_release);
         }
-        LogWarn("SVC_FAIL", "Failed to register ysx.ui v1 service; rolled back MenuItem hooks.");
         return 0;
     }
 
-    if (InstallEmptyShopGuard()) LogInfo("SHOP_EMPTY_OK", "Empty shop selection guard active.");
+    if (shop_ok) LogInfo("SHOP_EMPTY_OK", "Empty shop selection guard active.");
     else LogWarn("SHOP_EMPTY_SKIP", "Shop guard unavailable. Native shop left unchanged.");
     LogInfo("INIT_OK", item_tab_ok
         ? "Core UI service (ysx.ui v1) ready: Item Menu MOD tab + Shared DX11 HUD Renderer."
@@ -1416,11 +1343,16 @@ extern "C" __declspec(dllexport) void YsXMod_Shutdown(void) {
             g_api->unregister_services_by_mod(g_api->mod_id);
         }
     }
-    AcquireSRWLockExclusive(&g_hud_lock);
-    g_hud_layers.clear();
-    ReleaseSRWLockExclusive(&g_hud_lock);
-    WaitForPresentCallbacksDrain();
-    g_empty_shop_tx.Rollback();
+    std::lock_guard<std::mutex> frame(g_frame_lock);
+    g_stopping = true;
+    save_prompt::stop();
+    {
+        std::lock_guard<std::mutex> lock(g_hud_lock);
+        g_hud_layers.clear();
+    }
+    const bool shop_restored = g_empty_shop_tx.Rollback();
+    if (!g_item_tab_tx.Rollback() || !shop_restored) LogWarn("ROLLBACK_FAILED", "UI restore incomplete. Restart required.");
+    g_item_tab_installed.store(false, std::memory_order_release);
     image::shutdown();
     ReleaseSharedRenderer();
 }

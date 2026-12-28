@@ -25,6 +25,21 @@ def registry_tests(work):
         return used,set(),1800
     canonical=b'# ysx registry v1\n[content]\nalpha/action.test=9\nalpha/model.body=9010\n[event]\n[area]\n# end\n'
     with patch.object(planner,'retail',retail):
+        for mid, flag in [('alpha', ''), ('zulu', 'index_override=0')]:
+            folder = root/'mods'/mid
+            with (folder/'mod.ini').open('a') as stream:
+                stream.write(flag)
+            (folder/'override/table').mkdir(parents=True)
+            (folder/'override/table/t_text.tbl').touch()
+        (root/'mods/zulu/lang.ini').write_text('name=test')
+        exact = planner.explain(work, 'table/t_text.tbl')
+        assert [m['winner'] for m in exact['matches'] if m['match_type']=='vfs_override'] == ['alpha']
+        assert any(m.get('route')=='exact' for m in exact['matches'])
+        fallback = planner.explain(work, 'table_eng/t_text.tbl')
+        assert [m.get('route') for m in fallback['matches']] == ['locale_fallback']
+        assert fallback['evidence']['actual_read'] is None
+        assert not planner.explain(work, 'asset/metafile/table/t_text.tbl')['found']
+        assert planner._indexed('alpha', {'index_override':'ON'})
         cold=planner.plan(work)
         assert cold['active']['zulu/action.test']==1 and cold['active']['alpha/action.test']==2
         reg.write_bytes(canonical)

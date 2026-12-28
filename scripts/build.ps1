@@ -61,7 +61,7 @@ $batLines = @(
     "echo [1/2] Building winmm.dll (Thin Proxy / Bootstrapper, Core ABI v1)...",
     "cl.exe /nologo /std:c++17 /O2 /EHsc /MT /W3 /LD /utf-8 `"$srcDir\winmm_proxy.cpp`" /I`"$sdkDir`" /Fe:`"$buildDir\winmm.dll`" /Fo:`"$buildDir\\`" /link /DEF:`"$srcDir\winmm.def`"",
     "if errorlevel 1 exit /b %errorlevel%",
-    "echo [2/2] Building mod_manager\plugin.dll (Core MOD Manager Host v1.8)...",
+    "echo [2/2] Building mod_manager\plugin.dll (Core MOD Manager Host v1.9)...",
     "cl.exe /nologo /std:c++17 /O2 /EHsc /MT /W3 /LD /utf-8 `"$srcDir\aob_scanner.cpp`" `"$srcDir\vfs_hooks.cpp`" `"$srcDir\lang_registry.cpp`" `"$srcDir\mod_manager.cpp`" /I`"$srcDir`" /I`"$sdkDir`" /Fe:`"$buildDir\plugins\mod_manager\plugin.dll`" /Fo:`"$buildDir\plugins\mod_manager\\`" /link user32.lib gdi32.lib shell32.lib d3d11.lib dxgi.lib d3dcompiler.lib",
     "if errorlevel 1 exit /b %errorlevel%"
 )

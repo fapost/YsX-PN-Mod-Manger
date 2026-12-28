@@ -4,11 +4,11 @@
 
 > 适用对象：后续接手维护、排查 Bug、适配游戏更新、开发新 MOD 插件或重新打包的 AI Agent / 开发者。
 > 游戏目标：Steam 版 *Ys X: Proud Nordics*（NIS America 版）。
-> 最后更新：2026-12-25（v1.9 / Core ABI v1 / Plugin SDK API v13 / 7 核心服务）
+> 维护基线 v1.9 · Core ABI v1 · 插件 API v13 · 七个核心服务
 
 ## 本版维护入口
 
-本轮正式功能已完成实机验收。先看 [进度](../PROGRESS.md) 和 [验收结果](JOINT_TEST.md)。旧 65 项清单是历史记录。复现问题或变更行为时按受影响功能回归。竞技场、白猫、临时 F9 入口仅用于早期验证，均不随运行包发布。测试参考代码位于 tests/reference，构建脚本只扫描 plugins。
+先看[进度](../PROGRESS.md)、[审计记录](CODE_AUDIT_1_9.md)、[验收状态](JOINT_TEST.md)和[下一步计划](SDK_ROADMAP.md)。此前实机结论仅适用于当时构建。审计修复仍需 R1–R5。竞技场、白猫和临时 F9 入口不随运行包发布，不安排相关实机测试。参考代码在 `tests/reference`，构建脚本扫描 `plugins`。
 
 | 任务 | 先查这里 | 核对要点 |
 | --- | --- | --- |
@@ -33,6 +33,18 @@ saved_item_state_test.exe
 ### 版本与资源边界
 
 源码包含管理器、七核心、五个可选插件的代码和通用语言接口。汉化插件源码、译文、字库和模型资源留在仓库外。package.ps1 只组装框架与插件文件。制作带资源的发行包时，在干净目录另行加入获准分发的资源。Standard 与 zh-CN 共用相同核心，只有 zh-CN 含独立语言包和相应开关。禁止从正在使用的游戏目录整树打包。
+
+### 部署前离线验证
+
+在仓库根目录使用 Visual Studio x64 开发者 PowerShell。暂存目录每次新建。core 检查覆盖暂存产物，实机结果单独记录。
+
+```powershell
+.\scripts\build.ps1
+.\tests\run_state_tests.cmd
+$stage = Join-Path $env:TEMP ("ysx-check-" + [guid]::NewGuid())
+.\scripts\stage.ps1 -StageDir $stage -SrcBuild "$PWD\build"
+python .\scripts\verify.py --game-dir $stage --build-dir .\build --mode core
+```
 
 ## 1. 不可违反的核心约束（Hard Invariants）
 
@@ -62,11 +74,11 @@ saved_item_state_test.exe
    - 宿主在 `early_init` 前只读探测原版语言表与 `MESS_SETTINGS`；插件在 `YsXMod_EarlyInit` 调用 `register_custom_language(&desc)` 领取动态枚举 ID；`RevokeCustomLanguagesForMod` 使用 tombstone（`revoked = true`）保持 `enum_id` 单调连续，白名单、Localizer 与下拉菜单均过滤已撤销条目；无有效自定义语言时 0 字节修改。
 6. **核心服务 `core_ui`（`"ysx.ui"` v1, `plugins/core_ui/plugin.cpp`）**：
    - 接管原生道具栏第 6 个 `MOD` 页签（6 处 `.text` 补丁经 `g_item_tab_tx` 原子提交，若 `register_service` 失败自动回滚）；降级态拒绝注册新物品；`Svc_UpdateModItem` 强制校验非空 `mod_id` 归属权；空列表时清零 `mp + 0x320`。
-   - 提供共享 DX11 2D HUD 渲染服务；`OnSharedPresent` 在共享锁下拷贝图层快照后解锁回调，`YsXMod_Shutdown` 先清图层并调用 `WaitForPresentCallbacksDrain()` 再释放渲染器。
-7. **核心服务 `core_world`（`"ysx.world"` v1, `plugins/core_world/plugin.cpp`）**：
+   - `OnSharedPresent` 串行绘制每帧。`hud_layers.inc` 在回调前释放注册表锁。注销会取消旧快照中的待执行项，跨线程注销等待正在执行的回调结束，自注销不等待自身。宿主退出时不保证调用插件 Shutdown。
+7. **核心服务 `core_world`（`"ysx.world"` v2, `plugins/core_world/plugin.cpp`）**：
    - 支持 `world_patch.ini` 声明式接入与 C ABI 动态注册，动态合并 `t_event.tbl`、`t_map_info.tbl`、可重定位 `#scp`（`.scpp`）与 `.scene` JSON。
-   - **一致性与事务保障**：通过 `g_registry_rev` / `g_built_rev` 消除并发重建丢更新；每次合并输出到独立 `YsX PN Mod\cache\core_world\gen_<N>\` 目录，全部成功才原子切换 `g_merged_vfs_map`，失败自动 `CACHE_ROLLBACK` 保留上一代完整缓存；显式 `event_id` / `area_id` 冲突直接拒绝并告警；按 `enumerate_effective_mods` 过滤活跃所有者并随游戏语言自动切换基底（原版语言跳过 `provides_lang` 语言包）。
-   - **优先级提示**：`core_world` 优先级高于普通内容 MOD，会接管其合并的 8 类世界核心表/脚本/场景路径；普通内容 MOD 应通过 `world_patch.ini` 或 `ysx.world` API 声明增量补丁，而非直接在 `override/` 覆盖整张 `t_event.tbl` / `t_map_info.tbl`。
+   - **一致性与事务保障**：通过 `g_registry_rev` / `g_built_rev` 消除并发重建丢更新；每次合并输出到独立 `YsX PN Mod\cache\core_world\<session>\gen_<N>\` 目录，全部成功才原子切换 `g_merged_vfs_map`，失败自动 `CACHE_ROLLBACK` 保留上一代完整缓存；显式 `event_id` / `area_id` 冲突直接拒绝并告警；按 `enumerate_effective_mods` 过滤活跃所有者并随游戏语言自动切换基底（原版语言跳过 `provides_lang` 语言包）。
+   - **优先级提示**：`world_core` 优先级高于普通内容 MOD，会接管其合并的 8 类世界核心表/脚本/场景路径；普通内容 MOD 应通过 `world_patch.ini` 或 `ysx.world` API 声明增量补丁，而非直接在 `override/` 覆盖整张 `t_event.tbl` / `t_map_info.tbl`。
 
 ## 3. 目录与产物结构
 
@@ -74,20 +86,20 @@ saved_item_state_test.exe
 - `winmm.dll`：轻量代理与核心引导器（删除或改名为 `winmm.dll.off` 即还原纯原版）。
 - `YsX PN Mod/`：
   - `mods.cfg`：界面语言偏好（`ui_lang`）与各 MOD 开关配置（原子落盘写入）
-  - `cache/core_world/gen_<N>/`：`core_world` 分代事务合并缓存
-  - `mods/mod_manager/`、`core_mod/ui_core/`、`core_mod/world_core/`：强制常驻核心与基础服务 MOD
+  - `cache/core_world/<session>/gen_<N>/`：`core_world` 分代事务合并缓存
+  - `mods/mod_manager/` 为宿主，`core_mod/<id>/` 存放七个基础服务。
   - `mods/<id>/`：独立 MOD 目录（`mod.ini`、可选 `world_patch.ini`、`override/`、`plugin.dll`）
   - `logs/bootstrap.log` & `logs/chs_mod.log`：代理引导日志与宿主/插件运行日志
 
 ### 仓库源码布局
 - `sdk/`：`ysx_core_abi.h`、`ysx_mod_plugin.h`（API v13）、`ysx_ui_service.h`、`ysx_world_service.h`、`ysx_patch_transaction.h`、`ysx_overlay_quad.h`、`python/ysx_content_sdk/`（`tbl.py`、`scp.py`、`scene.py`、`mod_builder.py`）
 - `src/`：`winmm_proxy.cpp`、`winmm.def`、`aob_scanner.cpp`、`chs_mod_core.h`、`lang_registry.cpp`、`vfs_hooks.cpp`、`mod_manager.cpp`
-- `plugins/`：`mod_manager`、`core_ui`、`core_world`、`exp_hud`、`dana_karja`、`god_mode`、`one_hit_999999`
-- `scripts/`：`build.ps1`、`install.ps1`、`package.ps1`、`verify.py`
+- `plugins/` 包含管理器清单、七个核心服务和五个可选插件，源码名与安装 ID 的映射见[文档导航](README.md)。
+- `scripts/` 包含 build、stage、install、package、verify 和 ysx 等工具。
 
 ## 4. 核心 Hook、IAT 与结构体数据速查
 
-> **重要**：所有游戏代码 Hook 均通过 `scan_text` 在 `.text` 段做 **AOB 唯一匹配**（`match_count == 1`），注释里的 RVA 仅作参考锚点。
+> **适用范围**　以下速查表只描述已核对样本。部分模块使用 AOB，VFS 和回标题仍依赖局部偏移。`save_core` 有明确的版本限制及固定地址。唯一命中不能证明对象布局、调用约定或存档格式兼容。详见[推进计划](SDK_ROADMAP.md)。
 
 ### A. 核心宿主与控制层（`src/mod_manager.cpp`, `src/vfs_hooks.cpp`）
 | 功能 | 入口 / 参考 RVA | AOB / 导入符号 | 关键行为 |
@@ -117,7 +129,7 @@ saved_item_state_test.exe
 
 1. **x64 跳板崩溃：必须做 16 字节动态栈对齐并收紧 RX 权限**：裸汇编跳板中用 `and rsp, -16` 对齐栈并保存易失 XMM 寄存器，写完跳板后务必调用 `ysx_patch::TightenExecPage(stub, size)` 取消写权限。
 2. **禁止在 `DllMain(DLL_PROCESS_DETACH)` 调用 `FreeLibrary`**：会导致 Loader Lock 死锁。
-3. **禁止在持有互斥锁时调用第三方回调或打高开销日志**：`OnSharedPresent` 与 `OnToggle` 均须快照数据、释放锁后再调用外部回调。
+3. **回调与锁**　调用第三方代码前释放注册表锁和管理器状态锁。绘制帧仍由帧锁串行保护。HUD 回调不得同步等待正在注销自己的线程。
 4. **不要缓存游戏对象裸指针到外部线程写入**：切场景后内存池会复用到其它对象；`YsXMod_OnToggle` 只翻转原子开关。
 5. **DX11 BackBuffer RTV 与多插件 Hook 共存红线**：绝不跨帧持有 BackBuffer RTV；`one_hit_999999` 与 `god_mode` 相邻字节区间必须保持零重叠。
 6. **PowerShell 5.1 编码**：`.ps1` 脚本统一使用纯 ASCII 或 UTF-8 with BOM。

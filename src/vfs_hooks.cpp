@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "chs_mod_core.h"
+#include "ysx_patch_transaction.h"
 
 #include <windows.h>
 
@@ -17,21 +18,9 @@ namespace chs_mod {
 
 namespace {
 
-bool IsReadable(const void* ptr, size_t len) {
-    if (!ptr || len == 0) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(ptr, &mbi, sizeof(mbi)) == 0) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
-    const DWORD p = mbi.Protect & 0xFF;
-    const bool ok = (p == PAGE_READONLY || p == PAGE_READWRITE ||
-                     p == PAGE_EXECUTE_READ || p == PAGE_EXECUTE_READWRITE ||
-                     p == PAGE_WRITECOPY || p == PAGE_EXECUTE_WRITECOPY);
-    if (!ok) return false;
-    const auto start = reinterpret_cast<uintptr_t>(ptr);
-    const auto region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return start + len <= region_end;
-}
+
+
+using ysx_patch::IsReadable;
 
 bool PatchDisp32(const char* label, uintptr_t disp_addr, uintptr_t next_rip, uintptr_t target_addr) {
     const int64_t delta = static_cast<int64_t>(target_addr) - static_cast<int64_t>(next_rip);
@@ -61,7 +50,7 @@ bool SafeCopyCString(const char* src, char* dst, size_t dst_cap) {
             ++len;
         }
         dst[len] = '\0';
-        return len > 0;
+        return len > 0 && src[len] == '\0';
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         dst[0] = '\0';
         return false;
@@ -74,6 +63,8 @@ void SafeWriteWrapperMeta(uint8_t* wrapper, uint64_t fsz, int32_t mode) {
         *reinterpret_cast<uint64_t*>(wrapper + 0x10) = fsz;
         *reinterpret_cast<int32_t*>(wrapper + 0x08) = mode;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
+        // The stream buffer is complete, but optional wrapper metadata was unavailable.
+        return;
     }
 }
 
@@ -167,7 +158,7 @@ int HookedVfsOpen(void* stream, const char* path, int mode) {
             const std::wstring w_abs = Utf8ToWide(abs_redir);
 
             VecResizeFn vec_resize = g_vec_resize_fn;
-            if (vec_resize && !w_abs.empty()) {
+            if (stream && vec_resize && !w_abs.empty()) {
                 reason = "OPEN";
                 HANDLE h = CreateFileW(w_abs.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -191,9 +182,14 @@ int HookedVfsOpen(void* stream, const char* path, int mode) {
                         if (li.QuadPart > 0) {
                             const uint64_t fsz = static_cast<uint64_t>(li.QuadPart);
                             auto* sb = static_cast<uint8_t*>(stream);
-                            vec_resize(sb + 0x18, fsz);
-                            uint8_t* dst = *reinterpret_cast<uint8_t**>(sb + 0x18);
+                            uint8_t* dst = nullptr;
                             reason = "ALLOC";
+                            try {
+                                vec_resize(sb + 0x18, fsz);
+                                dst = *reinterpret_cast<uint8_t**>(sb + 0x18);
+                            } catch (...) {
+                                error = ERROR_NOT_ENOUGH_MEMORY;
+                            }
                             if (dst) {
                                 uint64_t total_read = 0;
                                 bool read_ok = true;
@@ -300,6 +296,7 @@ bool InstallGenericVfsHook() {
     if (can_trampoline) {
         uint8_t* tramp = static_cast<uint8_t*>(AllocNearModuleExec(open_entry, 64));
         if (!tramp) return false;
+        std::memset(tramp, 0xCC, 64); // Initialize padding between the two stubs.
 
         size_t tp = 0;
         std::memcpy(tramp + tp, orig_bytes, 5); tp += 5;
@@ -315,9 +312,10 @@ bool InstallGenericVfsHook() {
         std::memcpy(hook_stub + sp, &fn, 8); sp += 8;
         hook_stub[sp++] = 0xFF; hook_stub[sp++] = 0xE0;
 
-        DWORD old_p = 0;
-        VirtualProtect(tramp, 64, PAGE_EXECUTE_READ, &old_p);
-        FlushInstructionCache(GetCurrentProcess(), tramp, 64);
+        if (!ysx_patch::TightenExecPage(tramp, 64)) {
+            VirtualFree(tramp, 0, MEM_RELEASE);
+            return false;
+        }
 
         g_orig_vfs_open = reinterpret_cast<VfsOpenFn>(tramp);
 
@@ -347,9 +345,10 @@ bool InstallGenericVfsHook() {
     stub[sp++] = 0x48; stub[sp++] = 0xB8;
     std::memcpy(stub + sp, &fn, 8); sp += 8;
     stub[sp++] = 0xFF; stub[sp++] = 0xE0;
-    DWORD old_p = 0;
-    VirtualProtect(stub, 32, PAGE_EXECUTE_READ, &old_p);
-    FlushInstructionCache(GetCurrentProcess(), stub, 32);
+    if (!ysx_patch::TightenExecPage(stub, 32)) {
+        VirtualFree(stub, 0, MEM_RELEASE);
+        return false;
+    }
     if (PatchDisp32("vfs_open_call_0x7e05e2.hook", call_site + 1, call_site + 5, reinterpret_cast<uintptr_t>(stub))) {
         g_vfs_hook_available.store(true, std::memory_order_release);
         LogInfo("VFS", "VFS_CALL_HOOK_ACTIVE", "Hooked vfs_open call site (generic host VFS).");

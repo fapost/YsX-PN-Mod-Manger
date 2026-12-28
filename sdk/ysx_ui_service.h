@@ -80,6 +80,11 @@ struct YsXUiServiceV1 {
     int (*set_item_new)(const char* mod_id, uint32_t item_id, int unread);
     // Optional. An enabled item requires on_confirm. Invoked only after native Use.
     int (*set_item_usable)(const char* mod_id, uint32_t item_id, int enabled);
+    // Optional native save prompt. Null report invalidates consent. Null retry means blocked.
+    // -1 unavailable, 0 reject this load, 1 confirmed one-time retry for the same report and image.
+    int (*save_prompt)(const char* report, const char* key, const char* title, const char* retry);
+    // Optional synchronous decision for this load only. -1 requests host fallback, 0 cancels, 1 continues.
+    int (*confirm_load)(const char* report, const char* title, const char* accept);
 };
 
 #ifdef __cplusplus

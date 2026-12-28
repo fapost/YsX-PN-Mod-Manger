@@ -66,7 +66,7 @@ YsXRegistrationV1 g_registration{
 }
 
 int main(int argc, char** argv) {
-    assert(argc == 2);
+    assert(argc == 2 || (argc == 3 && !strcmp(argv[2], "--assist-only")));
     g_reg_svc = &g_registration;
 
     YsXModHostAPI api{};
@@ -94,6 +94,38 @@ int main(int argc, char** argv) {
 
     auto sys = static_cast<const YsXSystemV1*>(g_sys_svc);
     assert(sys && sys->size >= sizeof(YsXSystemV1));
+
+    if (argc == 3) {
+        const char* owners[] = {"god_mode", "one_hit_999999"};
+        const char* keys[] = {"system.god_mode", "system.one_hit_999999"};
+        YsXSystemRule deny{sizeof(YsXSystemRule), YSX_INHERIT, nullptr, nullptr, "assist.combat", nullptr, nullptr};
+        for (int order : {0, 1}) {
+            uint32_t ids[2]{};
+            for (int i : {order, 1-order}) {
+                ids[i] = sys->define_ability(owners[i], keys[i], "assist.combat", nullptr, 1);
+                assert(ids[i]);
+            }
+            assert(ids[0] != ids[1]);
+            for (int mask = 0; mask < 4; ++mask) {
+                for (int i : {0, 1}) assert(sys->set_enabled(ids[i], (mask >> i) & 1));
+                assert(sys->enter("challenge", "mp_mod_challenge", &deny));
+                assert(!sys->check_ability(ids[0]) && !sys->check_ability(ids[1]));
+                assert(g_observer);
+                g_observer(++g_session, g_writable, g_observer_user);
+                for (int i : {0, 1}) assert(sys->check_ability(ids[i]) == ((mask >> i) & 1));
+            }
+            shut();
+            assert(!g_sys_svc && !g_observer);
+            if (!order) {
+                assert(init(&api));
+                sys = static_cast<const YsXSystemV1*>(g_sys_svc);
+                assert(sys && sys->size >= sizeof(YsXSystemV1));
+            }
+        }
+        FreeLibrary(mod);
+        puts("PASS combat permissions, both orders, four settings, session reset and observer removal");
+        return 0;
+    }
 
     // 1. Wall run ability (requires unlock flag.bell) via runtime handle bridge
     uint32_t wall = sys->define("mod_test_arena", "system.wall_run", "movement.vertical", "flag.bell");

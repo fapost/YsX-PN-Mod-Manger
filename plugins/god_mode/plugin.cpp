@@ -1,6 +1,4 @@
-#include "ysx_mod_plugin.h"
-#include "ysx_patch_transaction.h"
-#include "ysx_system_service.h"
+#include "../combat_assist.h"
 
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -16,66 +14,10 @@
 
 namespace {
 
-alignas(4) volatile uint32_t g_god_mode_flag = 0;
-std::atomic<uint32_t> g_user_enabled{0};
 std::atomic<bool> g_addhp_installed{false};
 std::atomic<bool> g_recvdmg_installed{false};
 std::atomic<bool> g_dot_installed{false};
-const YsXModHostAPI* g_api = nullptr;
-const YsXSystemV1* g_sys = nullptr;
-uint32_t g_sys_handle = 0;
 
-void RefreshEffectiveFlag() {
-    const bool user_on = g_user_enabled.load(std::memory_order_acquire) != 0;
-    if (!user_on) {
-        g_god_mode_flag = 0u;
-        return;
-    }
-    if (g_sys && g_sys_handle &&
-        g_sys->size >= offsetof(YsXSystemV1, check_ability) + sizeof(g_sys->check_ability) &&
-        g_sys->check_ability) {
-        g_god_mode_flag = g_sys->check_ability(g_sys_handle) ? 1u : 0u;
-    } else {
-        g_god_mode_flag = 1u;
-    }
-}
-
-void OnPresent(void*, void*, void*, int, int) {
-    RefreshEffectiveFlag();
-}
-
-bool PatchJump(uintptr_t hook_addr, const uint8_t* expected, size_t len, uint8_t* stub,
-               const std::vector<uint8_t>& code) {
-    if (len < 5) return false;
-    if (g_api && g_api->claim_code_patch &&
-        !g_api->claim_code_patch(g_api->mod_id, hook_addr, len, "god_mode.PatchJump")) {
-        return false;
-    }
-    if (std::memcmp(reinterpret_cast<const void*>(hook_addr), expected, len) != 0) return false;
-
-    const int64_t rel = static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub)) -
-                        static_cast<int64_t>(hook_addr + 5);
-    if (rel < INT32_MIN || rel > INT32_MAX) return false;
-
-    std::memcpy(stub, code.data(), code.size());
-    ysx_patch::TightenExecPage(stub, 4096);
-
-    DWORD old_prot = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(hook_addr), len, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        return false;
-    }
-
-    std::vector<uint8_t> patch(len, 0x90);
-    patch[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    std::memcpy(patch.data() + 1, &rel32, 4);
-    std::memcpy(reinterpret_cast<void*>(hook_addr), patch.data(), len);
-
-    DWORD dummy = 0;
-    VirtualProtect(reinterpret_cast<void*>(hook_addr), len, old_prot, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(hook_addr), len);
-    return true;
-}
 
 // 1. 底层总闸: CStatus::AddHp(CStatus* rcx, float delta_xmm1, CBasicChara* owner_r8)
 bool InstallAddHpHook(const YsXModHostAPI* api) {
@@ -106,7 +48,7 @@ bool InstallAddHpHook(const YsXModHostAPI* api) {
     };
 
     emit({0x9C, 0x50}); // pushfq; push rax
-    emit({0x48, 0xB8}); emit_u64(reinterpret_cast<uintptr_t>(&g_god_mode_flag));
+    emit({0x48, 0xB8}); emit_u64(reinterpret_cast<uintptr_t>(&assist::flag));
     emit({0x83, 0x38, 0x00}); emit_jcc_skip(0x74);             // if (flag == 0) skip
     emit({0x4D, 0x85, 0xC0}); emit_jcc_skip(0x74);             // if (r8 == nullptr) skip
     emit({0x41, 0x80, 0xB8, 0x90, 0x16, 0x00, 0x00, 0x00});    // cmp byte ptr [r8+0x1690], 0
@@ -123,13 +65,13 @@ bool InstallAddHpHook(const YsXModHostAPI* api) {
     emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00}); emit_u64(hook_addr + 5);
 
     const uint8_t expected[5] = {0x48, 0x89, 0x5C, 0x24, 0x10};
-    if (!PatchJump(hook_addr, expected, sizeof(expected), stub, code)) return false;
+    if (!assist::PatchJump("god_mode.PatchJump", hook_addr, expected, sizeof(expected), stub, code)) return false;
 
     g_addhp_installed.store(true);
     if (api->log_info) {
         char msg[160]{};
         std::snprintf(msg, sizeof(msg), "Installed GodMode AddHp hook @ 0x%llX (flag=%u)",
-                      static_cast<unsigned long long>(hook_addr), g_god_mode_flag);
+                      static_cast<unsigned long long>(hook_addr), assist::flag);
         api->log_info("GODMODE", "OK_ADDHP", msg);
     }
     return true;
@@ -164,7 +106,7 @@ bool InstallRecvDmgHook(const YsXModHostAPI* api) {
     };
 
     emit({0x9C, 0x50}); // pushfq; push rax
-    emit({0x48, 0xB8}); emit_u64(reinterpret_cast<uintptr_t>(&g_god_mode_flag));
+    emit({0x48, 0xB8}); emit_u64(reinterpret_cast<uintptr_t>(&assist::flag));
     emit({0x83, 0x38, 0x00}); emit_jcc_skip(0x74);             // if (flag == 0) skip
     emit({0x48, 0x85, 0xFF}); emit_jcc_skip(0x74);             // if (rdi == nullptr) skip
     emit({0x80, 0xBF, 0x90, 0x16, 0x00, 0x00, 0x00});          // cmp byte ptr [rdi+0x1690], 0
@@ -181,7 +123,7 @@ bool InstallRecvDmgHook(const YsXModHostAPI* api) {
     emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00}); emit_u64(hook_addr + 7);
 
     const uint8_t expected[7] = {0x45, 0x0F, 0x5B, 0xD2, 0x48, 0x85, 0xDB};
-    if (!PatchJump(hook_addr, expected, sizeof(expected), stub, code)) return false;
+    if (!assist::PatchJump("god_mode.PatchJump", hook_addr, expected, sizeof(expected), stub, code)) return false;
 
     g_recvdmg_installed.store(true);
     if (api->log_info) {
@@ -223,7 +165,7 @@ bool InstallDoTHook(const YsXModHostAPI* api) {
 
     emit({0x3B, 0xF0, 0x0F, 0x4C, 0xF0});                      // orig: cmp esi, eax; cmovl esi, eax
     emit({0x9C, 0x50});                                        // pushfq; push rax
-    emit({0x48, 0xB8}); emit_u64(reinterpret_cast<uintptr_t>(&g_god_mode_flag));
+    emit({0x48, 0xB8}); emit_u64(reinterpret_cast<uintptr_t>(&assist::flag));
     emit({0x83, 0x38, 0x00}); emit_jcc_skip(0x74);             // if (flag == 0) skip
     emit({0x48, 0x85, 0xDB}); emit_jcc_skip(0x74);             // if (rbx == nullptr) skip
     emit({0x80, 0xBB, 0x90, 0x16, 0x00, 0x00, 0x00});          // cmp byte ptr [rbx+0x1690], 0
@@ -237,7 +179,7 @@ bool InstallDoTHook(const YsXModHostAPI* api) {
     emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00}); emit_u64(hook_addr + 5);
 
     const uint8_t expected[5] = {0x3B, 0xF0, 0x0F, 0x4C, 0xF0};
-    if (!PatchJump(hook_addr, expected, sizeof(expected), stub, code)) return false;
+    if (!assist::PatchJump("god_mode.PatchJump", hook_addr, expected, sizeof(expected), stub, code)) return false;
 
     g_dot_installed.store(true);
     if (api->log_info) {
@@ -252,68 +194,31 @@ bool InstallDoTHook(const YsXModHostAPI* api) {
 } // namespace
 
 extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
-    if (!api || api->struct_size < offsetof(YsXModHostAPI, register_present_callback) || api->api_version < 1u) {
-        return 0;
-    }
-    g_api = api;
-    g_user_enabled.store(api->initial_enabled ? 1u : 0u, std::memory_order_release);
-    if (api->api_version >= 9u && api->get_service) {
-        auto* svc = static_cast<const YsXSystemV1*>(api->get_service("ysx.system", 1, nullptr));
-        if (svc && svc->size >= offsetof(YsXSystemV1, check_ability) + sizeof(svc->check_ability) &&
-            svc->define_ability && svc->set_enabled && svc->check_ability) {
-            g_sys = svc;
-            g_sys_handle = g_sys->define_ability(api->mod_id, "system.god_mode", "assist.combat", nullptr,
-                                                 api->initial_enabled ? 1 : 0);
-            if (g_sys_handle && api->register_present_callback) {
-                api->register_present_callback(api->mod_id, &OnPresent);
-                if (api->log_info) api->log_info("GODMODE", "SYS_GATED", "Registered god_mode with ysx.system (assist.combat).");
-            }
-        }
-    }
-    RefreshEffectiveFlag();
-    auto report_st = [&](int st, const char* reason) {
-        if (api->api_version >= 5u &&
-            api->struct_size >= offsetof(YsXModHostAPI, report_status) + sizeof(api->report_status) &&
-            api->report_status) {
-            api->report_status(api->mod_id, st, reason);
-        }
-    };
-    const bool ok1 = InstallAddHpHook(api);
-    if (!ok1) {
+    if (!assist::Begin(api)) return 0;
+    if (!InstallAddHpHook(api)) {
         if (api->log_warn) {
             api->log_warn("GODMODE", "CORE_FAIL", "Core AddHp hook failed; refusing partial init to avoid zero-popup HP loss.");
         }
-        report_st(YSX_MOD_STATUS_FAILED, "核心Hook失败");
+        assist::Report(YSX_MOD_STATUS_FAILED, "核心Hook失败");
         return 0;
     }
+    assist::Bind("system.god_mode", "GODMODE",
+                 "Registered god_mode with ysx.system (assist.combat).");
     const bool ok2 = InstallRecvDmgHook(api);
     const bool ok3 = InstallDoTHook(api);
     if (!ok2 || !ok3) {
         if (api->log_warn) {
             api->log_warn("GODMODE", "PARTIAL_POPUP", "Core AddHp god mode active, but some damage-popup hooks were skipped.");
         }
-        report_st(YSX_MOD_STATUS_DEGRADED, "生命保护正常，部分伤害显示失效");
+        assist::Report(YSX_MOD_STATUS_DEGRADED, "生命保护正常，部分伤害显示失效");
     }
     return 1;
 }
 
 extern "C" __declspec(dllexport) void YsXMod_OnToggle(int enabled) {
-    g_user_enabled.store(enabled ? 1u : 0u, std::memory_order_release);
-    if (g_sys && g_sys_handle && g_sys->set_enabled) {
-        g_sys->set_enabled(g_sys_handle, enabled ? 1 : 0);
-    }
-    RefreshEffectiveFlag();
-    if (g_api && g_api->log_info) {
-        g_api->log_info("GODMODE", "TOGGLE", enabled ? "enabled=1 (live)" : "enabled=0 (live)");
-    }
+    assist::Toggle(enabled, "GODMODE");
 }
 
 extern "C" __declspec(dllexport) void YsXMod_Shutdown(void) {
-    if (g_api && g_api->register_present_callback) {
-        g_api->register_present_callback(g_api->mod_id, nullptr);
-    }
-    g_user_enabled.store(0u, std::memory_order_release);
-    g_god_mode_flag = 0u;
-    g_sys = nullptr;
-    g_sys_handle = 0;
+    assist::Shutdown();
 }

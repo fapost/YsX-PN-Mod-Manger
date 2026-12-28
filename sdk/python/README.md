@@ -2,6 +2,19 @@
 
 Zero-overwrite authoring SDK for building custom maps, native dialogs/menus, Look Point prompts, boundary/trigger boxes, and skip-safe cutscenes for *Ys X: Proud Nordics* via the Core MOD Manager VFS (`index_override=1`).
 
+## Offline evidence and S1 shop inspection
+
+`explain` reports planned VFS precedence only for ordinary indexed files. Missing or empty index_override defaults
+to enabled for regular mods. Unindexed declarations and language candidates are separate matches. Locale fallback
+applies only to the first script, table or ui component. A match does not prove activation. Runtime generation and
+actual reads stay null offline. A missing exact t_status declaration does not rule out Content's English base fallback.
+
+Run `python -B scripts/ysx.py inspect-shop PATH_TO_T_SHOP --items PATH_TO_T_ITEM` from the repository root.
+Use the matching locale and source. Omitting --items skips the item comparison. Row and byte offsets are zero-based.
+ProductInfo +4 is compared to ShopInfo +0. The optional +72 comparison skips 0xffffffff and checks ItemTableData +0.
+These are S1 observations only. Issues are advisory and return exit code 0 for a readable layout. Invalid or unsupported
+layouts return 1. Empty shops and repeated product groups are permitted. No files are changed.
+
 ## Modules
 
 | Module | Key APIs | Purpose |
@@ -61,3 +74,5 @@ def build_funcs(b: ScpBuilder, return_offsets=False):
     b.emit_standard_event_end(CHR_PLAYER, (25.2, -4.15, 200.4), end_rot_y=0.0)
     return offs if return_offsets else list(offs.keys())
 ```
+
+[Documentation](../../docs/README.md) · [Content services](../../docs/CONTENT_SERVICES.md)

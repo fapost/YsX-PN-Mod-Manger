@@ -40,9 +40,9 @@ struct Player {
         if(FAILED(CoCreateInstance(CLSID_MFMediaEngineClassFactory,nullptr,CLSCTX_INPROC_SERVER,IID_PPV_ARGS(&factory)))||
            FAILED(platform.attributes(&attr,2))||FAILED(attr->SetUnknown(MF_MEDIA_ENGINE_CALLBACK,sink.Get()))||
            FAILED(factory->CreateInstance(MF_MEDIA_ENGINE_AUDIOONLY,attr.Get(),&engine)))return false;
-        WCHAR url[8192];DWORD count=8192;
-        if(FAILED(UrlCreateFromPathW(file.c_str(),url,&count,0)))return false;
-        BSTR src=SysAllocString(url);if(!src)return false;
+        std::wstring url(8192,L'\0');DWORD count=static_cast<DWORD>(url.size());
+        if(FAILED(UrlCreateFromPathW(file.c_str(),url.data(),&count,0)))return false;
+        BSTR src=SysAllocString(url.c_str());if(!src)return false;
         HRESULT hr=engine->SetSource(src);SysFreeString(src);
         return SUCCEEDED(hr)&&SUCCEEDED(engine->SetLoop(loop))&&SUCCEEDED(engine->Load());
     }

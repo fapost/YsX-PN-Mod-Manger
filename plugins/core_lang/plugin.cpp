@@ -36,7 +36,7 @@ std::string menuFile(const YsXCustomLanguageDesc& desc){
     return out.good()?rel.u8string():desc.message_yaml_rel;
 }
 int32_t add(const YsXModHostAPI* api,const YsXCustomLanguageDesc* d){
-    if(!api || !api->mod_id || !api->mod_dir || !api->mod_rel_dir || !d || !d->mod_id ||
+    if(!api || !api->mod_id || !api->mod_dir || !api->mod_rel_dir || !d || d->struct_size<sizeof(*d) || !d->mod_id ||
        _stricmp(api->mod_id,d->mod_id) || !api->register_custom_language)return -1;
     try{
         if(!d->lang_name||!d->message_yaml_rel)return -1;
@@ -88,15 +88,16 @@ int publish(const YsXModHostAPI* mod,const char* owner,const char* path,const ch
 }
 struct Pack {std::string owner,path;};
 void enumerate(const YsXEffectiveModInfo* m,void* user){
-    if(!m||!m->mod_id||!m->mod_dir||m->is_service||m->index_override)return;
+    if(!m||m->struct_size<offsetof(YsXEffectiveModInfo,provides_lang)||!m->mod_id||!m->mod_dir||m->is_service||m->index_override)return;
     static_cast<std::vector<Pack>*>(user)->push_back({m->mod_id,m->mod_dir});
 }
 void discover(){
     std::vector<Pack> list;
     host->enumerate_effective_mods_snapshot(enumerate,&list);
     std::sort(list.begin(),list.end(),[](auto& a,auto& b){
-        if((a.owner=="zh_cn")!=(b.owner=="zh_cn"))return a.owner=="zh_cn";
-        return norm(a.owner)<norm(b.owner);
+        const auto left=norm(a.owner),right=norm(b.owner);
+        if((left=="zh_cn")!=(right=="zh_cn"))return left=="zh_cn";
+        return left<right;
     });
     struct Candidate {Pack p;std::string name,msg;};
     std::vector<Candidate> valid;
@@ -123,7 +124,9 @@ void discover(){
     for(const auto& entry:valid){
         const auto& p=entry.p;const auto& name=entry.name;const auto& msg=entry.msg;
         std::string rel="YsX PN Mod\\mods\\"+p.owner+"\\",yaml=rel+msg;
-        auto api=*host;api.mod_id=p.owner.c_str();api.mod_dir=p.path.c_str();api.mod_rel_dir=rel.c_str();
+        YsXModHostAPI api{};
+        std::memcpy(&api,host,(std::min)(sizeof(api),size_t(host->struct_size)));
+        api.mod_id=p.owner.c_str();api.mod_dir=p.path.c_str();api.mod_rel_dir=rel.c_str();
         YsXCustomLanguageDesc desc{sizeof(desc),api.mod_id,name.c_str(),yaml.c_str(),"multilanguage/message_en.yaml",1};
         if(add(&api,&desc)<0)host->log_warn("CORE_LANG","PACK_REJECTED",p.owner.c_str());
     }
@@ -145,7 +148,7 @@ int resolve(const char* path,int mode,char* out,size_t cap){
 YsXLangServiceV1 svc{sizeof(svc),1,add,lookup,publish};
 }
 extern "C" __declspec(dllexport) int YsXMod_EarlyInit(const YsXModHostAPI* api){
-    if(!api || api->api_version<11 || !api->register_service)return 0;
+    if(!YsXHasDiscoveryHost(api))return 0;
     host=api;
     if(!api->register_service(api->mod_id,"ysx.lang",1,&svc))return 0;
     if(!api->register_service(api->mod_id,"ysx.word",1,&words::service)){

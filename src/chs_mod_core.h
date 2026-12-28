@@ -11,7 +11,7 @@ struct YsXModItemDesc;
 namespace chs_mod {
 
 constexpr int kHostVersionMajor = 1;
-constexpr int kHostVersionMinor = 8;
+constexpr int kHostVersionMinor = 9;
 constexpr const char* kLogPath = "YsX PN Mod\\logs\\chs_mod.log";
 
 enum class OverlayCapState : int {
@@ -54,6 +54,8 @@ struct AobResult {
 };
 
 AobResult ScanTextSection(const char* pattern_name, const char* ida_pattern);
+// Shared by the runtime scanner and the file-only compatibility comparison.
+AobResult ScanBytes(const uint8_t* data, size_t size, const char* ida_pattern);
 
 // 统一获取游戏 exe 所在目录（UTF-8，带末尾反斜杠，缓存）
 std::string GetExeDir();

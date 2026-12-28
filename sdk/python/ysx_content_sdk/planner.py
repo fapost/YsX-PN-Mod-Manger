@@ -15,6 +15,7 @@ from . import words
 from .tbl import TblPatcher
 from .wall_policy import validate as validate_wall
 
+HOST_VERSION = (1, 9)
 CORE_SERVICES = frozenset({
     'mod_manager', 'ui_core', 'save_core', 'system_core', 'content_core',
     'world_core', 'character_core', 'lang_core',
@@ -153,7 +154,7 @@ def _validate_single_package(mid, d, meta, *, check_word_locales=False):
     """Validate one package's internal declarations and extract structured metadata."""
     if '__parse_error__' in meta:
         raise ValueError(meta['__parse_error__'])
-    if tuple(map(int, meta.get('min_host_version', '0.0').split('.')[:2])) > (1, 8):
+    if tuple(map(int, meta.get('min_host_version', '0.0').split('.')[:2])) > HOST_VERSION:
         raise ValueError('host too old for ' + mid)
     save_uuid = str(UUID(meta['save_uuid'])) if meta.get('save_uuid') else ''
     requires = [_canon_dep(dep) for dep in meta.get('requires', '').split(',') if dep.strip()]
@@ -501,7 +502,7 @@ def _assemble_plan(game, root, mods):
             return
         stack.append(key)
         meta=mods[key][1]
-        if tuple(map(int,meta.get('min_host_version','0.0').split('.')[:2]))>(1,8):
+        if tuple(map(int,meta.get('min_host_version','0.0').split('.')[:2])) > HOST_VERSION:
             raise ValueError('host too old for '+key)
         for dep in meta.get('requires','').split(','):
             dep=_canon_dep(dep)
@@ -665,6 +666,10 @@ def plan(game):
     if duplicates:
         raise ValueError('duplicate package ' + duplicates[0])
     return _assemble_plan(game, root, mods)
+
+
+def _indexed(mid, meta):
+    return mid != 'mod_manager' and meta.get('index_override', '').lower() in ('', '1', 'true', 'on')
 
 
 def check(game, *, profile=None):
@@ -936,7 +941,7 @@ def check(game, *, profile=None):
         # Record non-fatal override overlap notices (index_override=1 files across active mods).
         override_owners = {}
         for mid in order:
-            if mods[mid][1].get('index_override', '0').lower() not in ('1', 'true'):
+            if not _indexed(mid, mods[mid][1]):
                 continue
             for rel in infos[mid]['override_files']:
                 if rel in override_owners:
@@ -1052,8 +1057,19 @@ def explain(game, query, *, profile=None):
             owner=owner,
             claims=[c for c in pkg_infos.get(owner, {}).get('char_claims', []) if c[0] == q_low],
         ))
-    override_providers = [mid for mid in report['active_packages']
-                          if mid in pkg_infos and q_low in pkg_infos[mid]['override_files']]
+    override_providers = []
+    base = re.sub(r'^(script|table|ui)_(eng|jp|fre|ger|spa)/', r'\1/', q_low)
+    for mid, info in pkg_infos.items():
+        files = info['override_files']
+        exact = q_low in files
+        indexed = _indexed(mid, mods[mid][1])
+        if exact and indexed and load_plan:
+            override_providers.append(mid)
+        if exact and not indexed:
+            matches.append(dict(match_type='unindexed_file', key=q_low, owner=mid))
+        if (exact or base in files) and (info['path']/'lang.ini').is_file():
+            matches.append(dict(match_type='language_candidate', key=q_low, owner=mid,
+                                source=q_low if exact else base, route='exact' if exact else 'locale_fallback'))
     if override_providers:
         matches.append(dict(
             match_type='vfs_override',
@@ -1104,6 +1120,7 @@ def explain(game, query, *, profile=None):
 
     return dict(
         query=q_raw,
+        evidence=dict(scope='offline', plan_available=bool(load_plan), published_generation=None, actual_read=None),
         found=len(matches) > 0,
         matches=matches,
         quarantined_count=len(report['quarantined']),

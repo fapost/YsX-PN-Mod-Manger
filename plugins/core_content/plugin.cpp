@@ -387,8 +387,9 @@ struct Batch {
     U start=0;
     void begin(const YsXSaveServiceV1* s,const YsXSystemV1* y){
         if(start)return;
-        check(s && s->size>=offsetof(YsXSaveServiceV1,finish_handles)+sizeof(s->finish_handles)
-              &&s->begin_handles&&s->finish_handles,"save_core missing handle transaction");
+        if(!s || s->size<offsetof(YsXSaveServiceV1,finish_handles)+sizeof(s->finish_handles)
+              || !s->begin_handles || !s->finish_handles)
+            throw std::runtime_error("save_core missing handle transaction");
         if(y)check(y->size>=offsetof(YsXSystemV1,rollback_handles)+sizeof(y->rollback_handles)
               &&y->rollback_handles,"system_core missing handle transaction");
         save=s;system=y;start=s->begin_handles();
@@ -578,10 +579,10 @@ void init(bool real=false){
                     if(kv.first.rfind(mid+"/",0)!=0)continue;
                     auto k=kind(kv.first);
                     if(k=="system"){
-                        auto svc=static_cast<const YsXSystemV1*>(api->get_service("ysx.system",1,nullptr));
+                        auto systemApi=static_cast<const YsXSystemV1*>(api->get_service("ysx.system",1,nullptr));
                         auto sep=kv.second.find('|'),slash=kv.first.find('/');
                         auto owner=kv.first.substr(0,slash);
-                        check(svc&&svc->size>=offsetof(YsXSystemV1,define)+sizeof(svc->define)&&svc->define&&sep!=kv.second.npos,"missing system service");
+                        check(systemApi&&systemApi->size>=offsetof(YsXSystemV1,define)+sizeof(systemApi->define)&&systemApi->define&&sep!=kv.second.npos,"missing system service");
                         auto flag=kv.second.substr(0,sep);
                         check(declarations.count(owner+"/"+flag)!=0,"missing unlock flag "+flag);
                     }else if(k=="flag"){
@@ -617,11 +618,12 @@ void init(bool real=false){
                         batch.begin(saves,static_cast<const YsXSystemV1*>(api->get_service("ysx.system",1,nullptr)));
                     }
                     if(k=="system"){
-                        auto svc=static_cast<const YsXSystemV1*>(api->get_service("ysx.system",1,nullptr));
+                        const auto* systemApi=batch.system;
+                        if(!systemApi || !systemApi->define)throw std::runtime_error("system service unavailable during binding");
                         auto sep=kv.second.find('|'),slash=kv.first.find('/');
                         auto owner=kv.first.substr(0,slash),key=kv.first.substr(slash+1);
                         auto flag=kv.second.substr(0,sep);
-                        auto id=svc->define(owner.c_str(),key.c_str(),kv.second.substr(sep+1).c_str(),flag.c_str());
+                        auto id=systemApi->define(owner.c_str(),key.c_str(),kv.second.substr(sep+1).c_str(),flag.c_str());
                         check(id!=0,"invalid system "+kv.first);
                         active.emplace(kv.first,id);
                         continue;
@@ -692,7 +694,7 @@ void finishStage(int commit){
 }
 }
 extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* a){
-    if(!a||a->api_version<11||!a->get_service||!a->enumerate_effective_mods_snapshot||!a->register_vfs_resolver||!a->register_service)return 0;
+    if(!YsXHasDiscoveryHost(a)||!a->exe_dir||!a->get_service||!a->register_vfs_resolver)return 0;
     api=a;
     try{
         init();

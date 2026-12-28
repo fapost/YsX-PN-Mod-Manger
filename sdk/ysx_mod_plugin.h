@@ -104,6 +104,12 @@ struct YsXSavePackage {
     int state;
 };
 using YsXPackageVisitor=void(*)(const YsXSavePackage*,void*);
+// Static preflight only. A match does not prove service availability or runtime safety.
+enum YsXCompatStatus : int {
+    YSX_COMPAT_UNKNOWN=0, YSX_COMPAT_MATCH=1, YSX_COMPAT_MISSING=2,
+    YSX_COMPAT_AMBIGUOUS=3, YSX_COMPAT_LAYOUT=4, YSX_COMPAT_UNLISTED=5,
+    YSX_COMPAT_INVALID_RULE=6, YSX_COMPAT_DENIED=7
+};
 struct YsXModHostAPI {
     uint32_t struct_size;
     uint32_t api_version;
@@ -190,7 +196,25 @@ struct YsXModHostAPI {
     void (*set_photo_capture)(int active);
     uint32_t (*take_photo_command)(); // one VK per press, 0 if none
     int (*photo_panel_open)();
+    // Optional v13 tail. Pass nullptr for the whole module or a literal rule name.
+    int (*query_compat)(const char* module, const char* name);
 };
+
+inline int YsXQueryCompat(const YsXModHostAPI* api,const char* module,const char* name=nullptr) {
+    if(!api || api->api_version<13 ||
+       api->struct_size<offsetof(YsXModHostAPI,query_compat)+sizeof(api->query_compat) ||
+       !api->query_compat)return YSX_COMPAT_UNKNOWN;
+    return api->query_compat(module,name);
+}
+
+// Minimum host prefix for cores that discover packs and publish services.
+inline bool YsXHasDiscoveryHost(const YsXModHostAPI* api) {
+    return api && api->struct_size >= offsetof(YsXModHostAPI, enumerate_effective_mods_snapshot)
+                                    + sizeof(api->enumerate_effective_mods_snapshot)
+        && api->api_version >= 11 && api->mod_id && *api->mod_id
+        && api->register_service && api->unregister_services_by_mod
+        && api->enumerate_effective_mods_snapshot && api->log_info && api->log_warn;
+}
 
 // Plugin entry points (export as C symbols)
 // Threading & Lifecycle Contract:

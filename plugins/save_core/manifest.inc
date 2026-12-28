@@ -157,6 +157,7 @@ void attach(Values& state,const List& installed,const std::string& map){
     }
 }
 struct PromptText {
+    const char *error, *cancel, *accept;
     const char *corrupt, *multi_map, *missing_map_pre, *missing_map_suf;
     const char *not_installed, *uuid_mismatch, *disabled, *blocked, *failed, *inactive, *no_map, *req_map, *ver_diff;
     const char *saved_lbl, *undeclared, *local_lbl;
@@ -164,12 +165,14 @@ struct PromptText {
 };
 const PromptText& promptStrings(){
     static const PromptText kZh{
+        "读档有风险 · 取消", "存档 MOD 有差异 · 取消", "继续读取",
         "存档清单损坏或存在重复身份。\n","当前地图由多个包声明，无法确定归属。\n","缺少当前地图 ","。\n",
         "未安装","包身份不一致","已禁用","依赖受阻","初始化失败","尚未生效","未提供当前地图","，当前地图必需","版本不同",
         "存档 ","未声明"," · 本地 ",
         "无法识别存档布局或扩展格式。","扩展数据损坏或缺少匹配的独立副本。","无法核实此槽位的独立副本。"," 当前地图尚未成功发布。"
     };
     static const PromptText kEn{
+        "Risky load · Cancel", "MOD mismatch · Cancel", "Continue loading",
         "Save manifest is damaged or contains duplicate package UUIDs.\n",
         "Current map is claimed by multiple packages; ownership is ambiguous.\n","Missing current map ",".\n",
         "Not installed","Package UUID mismatch","Disabled","Dependency blocked","Init failed","Not active yet",
@@ -179,6 +182,7 @@ const PromptText& promptStrings(){
         "Cannot verify the sidecar backup for this slot."," Current map failed to publish."
     };
     static const PromptText kJa{
+        "ロードに危険あり・キャンセル", "MODの相違・キャンセル", "ロードを続ける",
         "セーブのマニフェストが破損しているか重複UUIDがあります。\n",
         "現在のマップが複数MODに宣言されており所有者を特定できません。\n","現在のマップが見つかりません: ","。\n",
         "未インストール","パッケージUUID不一致","無効化","依存ブロック","初期化失敗","未反映",
@@ -256,10 +260,16 @@ bool preflight(const char* data,const Snapshot& file){
             }
         }
     }
-    if(result.report.empty())return true;
-    log(result.blocked?"DEPENDENCY_BLOCK":"DEPENDENCY_WARN",file.slot+" "+result.report,true);
-    auto detail=file.slot+"\n"+result.report;
-    int answer=host->confirm_save_load(detail.c_str(),result.blocked);
-    return !result.blocked&&answer;
+    if (result.report.empty()) return true;
+    auto detail = file.slot + "\n" + result.report;
+    log(result.blocked ? "DEPENDENCY_RISK" : "DEPENDENCY_WARN", detail, true);
+    const auto ui = host->get_service
+        ? static_cast<const YsXUiServiceV1*>(host->get_service(YSX_UI_SERVICE_NAME, 1, nullptr)) : nullptr;
+    if (ui && ui->version == 1 &&
+        ui->struct_size >= offsetof(YsXUiServiceV1, confirm_load) + sizeof(ui->confirm_load) && ui->confirm_load) {
+        const int decision = ui->confirm_load(detail.c_str(), result.blocked ? t.error : t.cancel, t.accept);
+        if (decision != -1) return decision == 1;
+    }
+    return host->confirm_save_load(detail.c_str(), 0) == 1;
 }
 }

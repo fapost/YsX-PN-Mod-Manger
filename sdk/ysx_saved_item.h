@@ -31,15 +31,27 @@ struct SavedItem {
             && ui->version==YSX_UI_SERVICE_VERSION && ui->set_item_usable
             && ui->set_item_usable(owner,id,enabled?1:0);
     }
+    bool canTrackRead(uint32_t id) const {
+        if (!id || !supportsNew() || !readKey || !*readKey || !owned()) return false;
+        // Match save_core's ASCII key folding, independent of the process locale.
+        auto fold=[](char c) { return c>='A' && c<='Z' ? c+32 : c; };
+        const char* a=ownedKey;
+        const char* b=readKey;
+        while (*a && fold(*a)==fold(*b)) {
+            ++a;
+            ++b;
+        }
+        return *a || *b;
+    }
     bool syncNew(uint32_t id) const {
-        if(!id || !supportsNew() || !readKey || !*readKey || !owned())return false;
+        if (!canTrackRead(id)) return false;
         int64_t read=0;
         save->get(owner,readKey,&read);
         return ui->set_item_new(owner,id,read==0)!=0;
     }
     // Call only from the native confirmation callback, never from a preview.
     bool confirm(uint32_t id) const {
-        if(!id || !supportsNew() || !readKey || !*readKey || !owned())return false;
+        if (!canTrackRead(id)) return false;
         int64_t read=0;
         save->get(owner,readKey,&read);
         if(!read && (save->size<offsetof(YsXSaveServiceV1,set)+sizeof(save->set) ||

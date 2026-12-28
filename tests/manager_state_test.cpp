@@ -1,6 +1,7 @@
 // Standalone debug test. Build with the Manager support translation units, no game.
 #include "src/mod_manager.cpp"
 #include <cassert>
+#include "ysx_music_service.h"
 #include <fstream>
 #include <thread>
 #include <future>
@@ -8,6 +9,50 @@
 using namespace chs_mod;
 
 int main() {
+    std::ofstream("mixed.cfg")<<"MyMod=ON\nOther=TrUe\nOff=No\n";
+    auto config=LoadModsConfig("mixed.cfg");
+    assert(config.at("mymod") && config.at("other") && !config.at("off"));
+    uint32_t missingVersion=123;
+    assert(!Host_GetService("missing",1,&missingVersion) && !missingVersion);
+    YsXUiServiceV1 uiProbe{};
+    uiProbe.version=1;
+    uiProbe.struct_size=offsetof(YsXUiServiceV1,set_item_new);
+    assert(!Host_RegisterService("other","YSX.UI",1,&uiProbe));
+    assert(Host_RegisterService("ui_core","ysx.ui",1,&uiProbe));
+    assert(HasPrimaryService(*CoreFor("core_ui")));
+    g_mod_active_for_vfs["ui_core"]=true;
+    assert(GetValidatedUiServiceV1()==&uiProbe);
+    --uiProbe.struct_size;
+    assert(!GetValidatedUiServiceV1());
+    Host_UnregisterServicesByMod("UI_CORE");
+    assert(!HasPrimaryService(*CoreFor("ui_core")));
+    static int releases=0;
+    YsXMusicV1 musicProbe{};
+    musicProbe.version=1;
+    musicProbe.size=offsetof(YsXMusicV1,release_owner);
+    musicProbe.release_owner=[](const char* owner){
+        assert(!strcmp(owner,"removed"));
+        ++releases;
+    };
+    assert(Host_RegisterService("content_core","ysx.music",1,&musicProbe));
+    g_mod_active_for_vfs["content_core"]=true;
+    CleanupModHostResources("removed");
+    assert(!releases);
+    musicProbe.size=sizeof(musicProbe);
+    CleanupModHostResources("removed");
+    assert(releases==1);
+    Host_UnregisterServicesByMod("content_core");
+    CleanupModHostResources("removed");
+    assert(releases==1);
+    char badPath[16]{};
+    Host_RegisterVfsResolver("ui_core",[](const char*,int,char* out,size_t len){
+        memset(out,'x',len);return 1;
+    });
+    assert(!ResolveUnifiedVfsPath("test.bin",0,badPath,sizeof badPath,nullptr)&&!badPath[0]);
+    Host_RegisterVfsResolver("ui_core",[](const char*,int,char*,size_t)->int{throw 1;});
+    assert(!ResolveUnifiedVfsPath("test.bin",0,badPath,sizeof badPath,nullptr));
+    Host_RegisterVfsResolver("ui_core",nullptr);
+    g_mod_active_for_vfs.clear();
     assert(ModRelDir("core_character")=="YsX PN Mod\\core_mod\\character_core\\");
     assert(ModRelDir("dana_karja")=="YsX PN Mod\\mods\\dana_karja\\");
     std::ofstream("alias.ini")<<"requires=core_content,core_world,save_core\n";

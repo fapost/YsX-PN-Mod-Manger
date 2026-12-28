@@ -373,7 +373,9 @@ YsXSystemV1 g_service{
 } // namespace
 
 extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
-    if (!api || api->api_version < 11 || !api->get_service || !api->register_service) return 0;
+    if (!api || api->struct_size < offsetof(YsXModHostAPI, unregister_services_by_mod)
+                                 + sizeof(api->unregister_services_by_mod) ||
+        !api->mod_id || api->api_version < 11 || !api->get_service || !api->register_service) return 0;
     g_host = api;
     g_save = static_cast<const YsXSaveServiceV1*>(api->get_service("ysx.save", 1, nullptr));
     if (!g_save || g_save->size < offsetof(YsXSaveServiceV1,set_session_observer)+sizeof(g_save->set_session_observer) ||

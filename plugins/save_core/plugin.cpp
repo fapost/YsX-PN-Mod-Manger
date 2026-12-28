@@ -14,10 +14,12 @@
 #include <mutex>
 #include <atomic>
 #include <algorithm>
+#include "../../src/compat_image.h"
 #include "ysx_registration.h"
 #include "ysx_system_service.h"
 #include "ysx_system_policy.h"
 #include "ysx_save_service.h"
+#include "ysx_ui_service.h"
 namespace {
 namespace fs=std::filesystem;
 using U=uint32_t;
@@ -394,7 +396,9 @@ struct LoadScope {
     LoadScope(){inLoad=true;}
     ~LoadScope(){inLoad=before;}
 };
+std::atomic<bool> bridgeStopped{false};
 void saveBuffer(void* manager,char* data){
+    if(bridgeStopped.load()){nativeSerialize(manager,data);return;}
     if(!inLoad){std::lock_guard l(guard);encoded=false;}
     nativeSerialize(manager,data);
     if(inLoad)return;
@@ -475,6 +479,7 @@ Snapshot deferred;
 const void* deferredAddress=nullptr;
 void* stageLoad(void* dst,const void* src,size_t n){
     auto result=nativeStage(dst,src,n);
+    if(bridgeStopped.load())return result;
     std::lock_guard l(guard);
     deferred={};deferredAddress=nullptr;
     if(n==embedded::size){
@@ -484,7 +489,7 @@ void* stageLoad(void* dst,const void* src,size_t n){
     return result;
 }
 bool loadBuffer(void* manager,const char* data,bool mode,bool disk){
-    if(inLoad)return nativeDeserialize(manager,data,mode);
+    if(bridgeStopped.load()||inLoad)return nativeDeserialize(manager,data,mode);
     LoadScope scope;
     Snapshot file;
     {
@@ -537,6 +542,7 @@ bool isActive(void* obj){
 }
 bool query(void* obj,U id){
     if(id<first||id>=limit)return originalQuery(obj,id);
+    if(bridgeStopped.load())return false;
     YsXSaveHandleQueryFn extFn=nullptr;void* extUser=nullptr;
     {
         std::lock_guard l(guard);if(id-first>=keys.size())return false;
@@ -552,6 +558,7 @@ bool query(void* obj,U id){
 }
 bool change(void* obj,U id,bool v){
     if(id<first||id>=limit)return originalChange(obj,id,v);
+    if(bridgeStopped.load())return false;
     std::lock_guard l(guard);if(id-first>=keys.size())return false;
     if(!writable||keys[id-first].empty())return false;
     auto old=valueOf(keys[id-first]);bool was=old&&*old!=0;auto& key=keys[id-first];
@@ -562,17 +569,17 @@ bool change(void* obj,U id,bool v){
 }
 void clear(void* obj){
     originalClear(obj);
-    if(!inLoad&&isActive(obj))reset();
+    if(!bridgeStopped.load()&&!inLoad&&isActive(obj))reset();
 }
 void decode(void* obj,const void* data){
-    originalDecode(obj,data);if(inLoad||!isActive(obj))return;
+    originalDecode(obj,data);if(bridgeStopped.load()||inLoad||!isActive(obj))return;
     try{
         restore();
     }catch(...){std::lock_guard l(guard);writable=false;encoded=false;current.clear();edits.clear();scriptGrants.clear();++revision;}
 }
 void* encode(void* obj){
     auto data=originalEncode(obj);
-    if(!inLoad&&isActive(obj)){
+    if(!bridgeStopped.load()&&!inLoad&&isActive(obj)){
         std::lock_guard l(guard);captured=merged();encoded=writable;
         // Encoding the active game ends any uncommitted preview.
         pending={};
@@ -616,6 +623,7 @@ void beginOutput(void* obj,File f){
 int openFile(void* obj,const char* path,int mode){
     // All native paths still go through the original stream exactly once.
     int result=originalOpen(obj,path,mode);
+    if(bridgeStopped.load())return result;
     try{
         File f=identify(path,mode);
         if(!f.slot.empty()){
@@ -638,7 +646,7 @@ int openFile(void* obj,const char* path,int mode){
 }
 size_t writeFile(void* obj,const void* data,size_t n){
     auto result=originalWrite(obj,data,n);
-    if(tracking){
+    if(!bridgeStopped.load()&&tracking){
         std::lock_guard l(guard);
         auto i=streams.find(obj);
         if(i!=streams.end()){
@@ -653,7 +661,7 @@ size_t writeFile(void* obj,const void* data,size_t n){
     return result;
 }
 void finish(void* obj,bool closed){
-    if(!tracking)return;
+    if(bridgeStopped.load()||!tracking)return;
     try{
         Output out;
         {
@@ -716,6 +724,7 @@ bool connectSaveBuffers(){
     if(!saveAdapters)return false;
     const uintptr_t callbacks[]={uintptr_t(&saveBuffer),uintptr_t(&diskLoad),uintptr_t(&internalLoad),uintptr_t(&stageLoad)};
     auto code=static_cast<unsigned char*>(saveAdapters);
+    std::memset(code,0xCC,64); // Fill jump padding before flushing the entire block.
     for(int i=0;i<4;++i){
         const unsigned char jump[]={0xff,0x25,0,0,0,0};
         std::memcpy(code+i*16,jump,6);
@@ -735,19 +744,23 @@ bool connectSaveBuffers(){
         if(!connect(p,0))return false;
     return connect(0x3f619d,3)&&connect(0x3f61d1,1)&&connect(0x3e2ab3,2)&&connect(0x4bfee7,2);
 }
-void disconnectSaveBuffers(){
-    bool released=true;
-    for(auto i=saveSites.rbegin();i!=saveSites.rend();++i)
-        released&=replaceSite(i->rva,i->installed,i->original);
-    if(released&&saveAdapters)VirtualFree(saveAdapters,0,MEM_RELEASE);
-    saveAdapters=nullptr;saveSites.clear();
-}
-
-
-void rollback(){
-    disconnectSaveBuffers();
-    for(auto i=patches.rbegin();i!=patches.rend();++i)swap({i->where,i->after,i->before});
-    patches.clear();host->release_code_patches_by_mod(host->mod_id);
+bool rollback(){
+    bridgeStopped.store(true);
+    for(size_t n=saveSites.size();n;--n){
+        auto& s=saveSites[n-1];
+        if(replaceSite(s.rva,s.installed,s.original))saveSites.erase(saveSites.begin()+n-1);
+    }
+    if(saveSites.empty() && saveAdapters && VirtualFree(saveAdapters,0,MEM_RELEASE))saveAdapters=nullptr;
+    for(size_t n=patches.size();n;--n){
+        auto& p=patches[n-1];
+        if(swap({p.where,p.after,p.before}))patches.erase(patches.begin()+n-1);
+    }
+    if(!saveSites.empty() || !patches.empty() || saveAdapters){
+        log("ROLLBACK_FAILED","Save bridge restore incomplete. Stop and restart before saving.",true);
+        return false;
+    }
+    host->release_code_patches_by_mod(host->mod_id);
+    return true;
 }
 template<class T>bool link(U where,U original,T& target,T replacement){
     target=reinterpret_cast<T>(image+original);
@@ -756,9 +769,14 @@ template<class T>bool link(U where,U original,T& target,T replacement){
     patches.push_back(p);return true;
 }
 bool install(){
+    if(!saveSites.empty() || !patches.empty() || saveAdapters)return false;
+    bridgeStopped.store(true);
     image=reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr));
     auto nt=reinterpret_cast<IMAGE_NT_HEADERS64*>(image+reinterpret_cast<IMAGE_DOS_HEADER*>(image)->e_lfanew);
     if(nt->FileHeader.TimeDateStamp!=0x6a1fcd81||nt->OptionalHeader.SizeOfImage!=0xf06000)return false;
+    // Retain the legacy PE gate even with a new host. Old v13 hosts have no query tail.
+    if(ysx_compat::CurrentDigest()!=ysx_compat::sample ||
+       !ysx_compat::SaveReady(image,nt->OptionalHeader.SizeOfImage))return false;
     patches.reserve(9);
     constexpr U f=0xb7a9d8,s=0xb497b8;
     return link(f+16,0x830df0,originalOpen,openFile)&&link(f+48,0x831170,originalWrite,writeFile)&&
@@ -769,8 +787,12 @@ bool install(){
 }
 }
 extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* a){
-    if(!a||a->api_version<13||!a->visit_save_packages||!a->confirm_save_load||!a->claim_code_patch||!a->release_code_patches_by_mod||!a->register_service)return 0;
+    if(!a || a->struct_size<offsetof(YsXModHostAPI,confirm_save_load)+sizeof(a->confirm_save_load) ||
+       !YsXHasDiscoveryHost(a) || !a->exe_dir || !a->alloc_near_exec ||
+       a->api_version<13||!a->visit_save_packages||!a->confirm_save_load||!a->claim_code_patch||!a->release_code_patches_by_mod||!a->register_service)return 0;
     host=a;root=fs::u8path(a->exe_dir)/"YsX PN Mod"/"saves";
+    const int status=YsXQueryCompat(a,"save_core");
+    if(status!=YSX_COMPAT_UNKNOWN && status!=YSX_COMPAT_MATCH)return 0;
     bool hasSystemCore=false;
     if(host->enumerate_effective_mods_snapshot){
         host->enumerate_effective_mods_snapshot([](const YsXEffectiveModInfo* m,void* p){
@@ -778,11 +800,16 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* a){
                 *static_cast<bool*>(p)=true;
         },&hasSystemCore);
     }
-    if(!install()||!host->register_service(host->mod_id,"ysx.save",1,&service)||
-       (!hasSystemCore&&!host->register_service(host->mod_id,"ysx.system",1,&systems::service))){
+    bool ok=false;
+    try { ok=install() && host->register_service(host->mod_id,"ysx.save",1,&service) &&
+       (hasSystemCore||host->register_service(host->mod_id,"ysx.system",1,&systems::service)); }
+    catch(...){ok=false;}
+    if(!ok){
         if(a->unregister_services_by_mod)a->unregister_services_by_mod(a->mod_id);
-        rollback();log("UNSUPPORTED","Build or dispatch table mismatch. No save bridge installed.",true);return 0;
+        if(rollback())log("UNSUPPORTED","Build or dispatch table mismatch. No save bridge installed.",true);
+        return 0;
     }
+    bridgeStopped.store(false);
     log("READY","P0.5.14 manifest + P1 registration + P2 ability predicates active.");return 1;
 }
 extern "C" __declspec(dllexport) void YsXMod_Shutdown(){

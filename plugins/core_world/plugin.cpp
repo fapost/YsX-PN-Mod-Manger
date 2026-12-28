@@ -3127,12 +3127,13 @@ const YsXWorldServiceV1 g_world_service = {
 } // namespace
 
 extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
-    if (!api) return 0;
+    if (!api || api->struct_size < offsetof(YsXModHostAPI, enumerate_effective_mods)
+                                   + sizeof(api->enumerate_effective_mods)) return 0;
     g_api = api;
     g_exe_dir = api->exe_dir ? api->exe_dir : "";
 
     if (api->api_version < 10u ||
-        api->struct_size < offsetof(YsXModHostAPI, enumerate_effective_mods) + sizeof(api->enumerate_effective_mods) ||
+        (api->api_version >= 11u && !YsXHasDiscoveryHost(api)) ||
         !api->register_service || !api->register_vfs_resolver || !api->enumerate_effective_mods) {
         LogWarn("OLD_HOST", "Core World requires Host API >= v10 (Service Registry + Effective Mod Enumeration).");
         return 0;

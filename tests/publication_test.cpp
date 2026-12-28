@@ -70,7 +70,16 @@ int main(int argc,char** argv){
     };
     api.enumerate_effective_mods=[](YsXMod_EnumMod_Fn,void*){return 0;};
     api.get_service=[](const char* k,uint32_t,uint32_t*){return services[k];};
-    api.register_service=[](const char*,const char* k,uint32_t,const void* p){services[k]=p;return 1;};
+    static std::map<std::string,std::string> owners;
+    api.register_service=[](const char* owner,const char* k,uint32_t,const void* p){
+        owners[k]=owner;services[k]=p;return 1;
+    };
+    api.unregister_services_by_mod=[](const char* owner){
+        for(auto it=owners.begin();it!=owners.end();){
+            if(it->second==owner){services.erase(it->first);it=owners.erase(it);}
+            else ++it;
+        }
+    };
     static YsXMod_Present_Fn pump=nullptr;
     api.register_present_callback=[](const char* owner,YsXMod_Present_Fn fn){
         if(!strcmp(owner,"content_core"))pump=fn;

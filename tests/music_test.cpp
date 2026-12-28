@@ -8,6 +8,14 @@ struct Fake {
     int ready(){return failed?-1:1;}
 };
 int main(int argc,char** argv){
+    const auto first=music::mix.add("first",L"a",false,1,0);
+    const auto other=music::mix.add("other",L"b",false,1,0);
+    music::release("FIRST");
+    music::release("first");
+    assert(music::state(first)==4 && music::state(other)==1);
+    music::release("other");
+    music::mix.tick(1);
+    assert(!music::state(first) && !music::state(other));
     music::Mixer<Fake> m;
     auto a=m.add("a",L"a",true,1,100);
     assert(a&&m.status(a)==1);

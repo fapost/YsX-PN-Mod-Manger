@@ -21,7 +21,7 @@ public:
         if(n) tail_.compare_exchange_strong(n,n-1);
     }
     template<class Read> static unsigned drain(Read read, UINT header) {
-        alignas(8) unsigned char scratch[16384];
+        alignas(8) static thread_local unsigned char scratch[16384];
         unsigned count=0;
         for (unsigned n=0;n<32;++n) {
             UINT capacity=sizeof(scratch);

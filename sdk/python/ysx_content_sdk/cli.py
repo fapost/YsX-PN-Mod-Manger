@@ -67,6 +67,17 @@ def cmd_check(args):
     return 0 if report['plan'] is not None else 1
 
 
+def cmd_inspect_shop(args):
+    from .tbl import inspect_shop
+
+    try:
+        _dump(inspect_shop(args.table, args.items))
+    except (ValueError, OSError) as err:
+        _dump(dict(ok=False, error=str(err)))
+        return 1
+    return 0
+
+
 def cmd_explain(args):
     try:
         result = planner.explain(args.game, args.key, profile=args.profile)
@@ -131,6 +142,7 @@ def cmd_test(args):
     python_suites = [
         ('test_plan', [py, str(tests_dir / 'test_plan.py'), game]),
         ('test_words', [py, str(tests_dir / 'test_words.py'), game]),
+        ('test_shop', [py, str(tests_dir / 'test_shop.py')]),
         ('test_media', [py, str(tests_dir / 'test_media.py')]),
         ('test_motion', [py, str(tests_dir / 'test_motion.py'), game]),
         ('test_offline_assets', [py, str(tests_dir / 'test_offline_assets.py'), game]),
@@ -311,6 +323,11 @@ def build_parser():
     pc.add_argument('--strict', action='store_true', help='Exit 1 if any package is quarantined')
     pc.add_argument('--publish', action='store_true', help='Atomically update load_plan.json when ok')
     pc.set_defaults(func=cmd_check)
+
+    shop = sub.add_parser('inspect-shop', help='Read S1 shop reference candidates without changing files')
+    shop.add_argument('table', type=Path)
+    shop.add_argument('--items', type=Path, help='matching t_item.tbl for optional candidate checks')
+    shop.set_defaults(func=cmd_inspect_shop)
 
     pe = sub.add_parser('explain', help='Explain symbol/resource ownership, ID, references, and overrides')
     pe.add_argument('key')

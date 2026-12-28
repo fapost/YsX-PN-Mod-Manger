@@ -1,6 +1,6 @@
 # 自创内容的注册和合并
 
-内容包依赖 core_content。需要人物路由时再依赖 core_character，需要剧情时依赖 core_world。改动资源后重启游戏。个人注册表 config/registration.ini 和预检报告 config/load_plan.json 不随包分发。首次发布可以从 content_ids.ini 和 world_id_registry.ini 导入，原文件保留。
+内容包使用运行时 ID `content_core`，人物路由增加 `character_core`，剧情增加 `world_core`。下文 `core_*` 指源码目录或旧别名。依赖声明优先使用安装 ID。改动资源后重启游戏。个人注册表 config/registration.ini 和预检报告 config/load_plan.json 不随包分发。首次发布可以从 content_ids.ini 和 world_id_registry.ini 导入，原文件保留。
 
 ## 运行时提交
 
@@ -47,7 +47,7 @@ core_lang 注册语言包并提供底表查询。私有汉化包负责字体和�
 
 ## 独立存档
 
-P0.5.5 测试版在游戏存档中内嵌键值并保留独立副本。以下接口说明适用于当前部署。开发期允许直接变更接口和格式，作者应随 SDK 更新声明和调用。[P0.5 说明](P0_5_SAVE.md) 包含实测步骤和后续计划。已接入内嵌清单和正式读档提示，实测步骤见 [联合验收](JOINT_TEST.md)。
+v1.9 使用 `save_core` 提供的 `ysx.save` v1，在存档中内嵌扩展并保留独立副本。纯外观替换无需声明存档依赖。存档桥有 EXE 版本限制，变更后使用独立副本验证。见[存档回归 R5](JOINT_TEST.md)和[按存档管理道具](../sdk/ysx_saved_item.md)。
 
 声明 flag.bell=save 后，脚本继续使用 push_int("@id:flag.bell") 和原来的布尔读写指令。save_core 在进入游戏的剧情标记存储前处理临时句柄。持久化键为 MOD 目录名加字段名，不依赖加载顺序。建议只用小写、数字、下划线和点。改名会改变持久化键，开发期可重建测试档。
 
@@ -115,7 +115,7 @@ icon.bell=media/bell.png
 
 ## P2.3 音乐与图片调用
 
-通过宿主 get_service 取版本 1，检查 size 和函数指针。内容发布成功后才解析键。现有竞技场演示接入位于游戏工作目录 _cn_work/plugins/whitecat_reward/reward.cpp。
+通过宿主 get_service 取版本 1，检查 size 和函数指针。内容发布成功后才解析键。[历史示例](../tests/reference/whitecat_reward/reward.cpp)只供查阅，不进入发行包。
 
 ~~~ini
 icon.bell=media/bell.png
@@ -134,7 +134,7 @@ bgm.bell=media/bell.wav
 
 使用 sdk/ysx_item_image.h。用 content_core.lookup 得到 item.bell 的编号，在初始化时调用 prepare(id)，由同一包的 icon.bell 提供图片。show(id, ms) 显示 1 至 10000 毫秒，hide(id) 隐藏。自制 HUD 可在 on_render 内调用 draw(ctx, id, x, y, box)，参数为后缓冲像素和正方形边长。使用 WIC 解码为预乘透明度 BGRA，最长边限制 512，最多缓存 64 张。DDS 支持范围受系统 WIC 解码器限制。无法解码时保留原生图标。
 
-银铃发奖监听 ysx.save.script_grant(owner, "flag.bell")，只跟踪脚本从无到有的变更。读档、清空或撤销时归零，编号不进存档。新奖励触发 2.6 秒右上方图片和可选音乐，音量 65%，淡入 200 毫秒，约 6 秒后淡出 700 毫秒。MOD 栏确认银铃可再次预览图片，预览不重播音乐。原生格子和 GET ITEM 卡片仍使用原图集，预览的时点跟随银铃标记，与卡片出现的精确帧差待测。
+历史示例中的银铃发奖监听 ysx.save.script_grant(owner, "flag.bell")，只跟踪脚本从无到有的变更。读档、清空或撤销时归零，编号不进存档。新奖励触发 2.6 秒右上方图片和可选音乐，音量 65%，淡入 200 毫秒，约 6 秒后淡出 700 毫秒。MOD 栏确认银铃可再次预览图片，预览不重播音乐。原生格子和 GET ITEM 卡片仍使用原图集，预览的时点跟随银铃标记，此示例不在当前验收范围。
 
 ## P3.2 只读战斗对照
 

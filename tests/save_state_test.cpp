@@ -2,6 +2,27 @@
 #include <cassert>
 #include <iostream>
 int main(){
+    assert(!install() && patches.empty() && saveSites.empty() && !saveAdapters);
+    int resets=0;
+    setSessionObserver([](uint64_t,int,void* ctx){ ++*static_cast<int*>(ctx); }, &resets);
+    notifySessionObserver(1,true);
+    setSessionObserver(nullptr,nullptr);
+    notifySessionObserver(2,false);
+    assert(resets==1);
+    static int released=0;
+    YsXModHostAPI local{};
+    local.mod_id="save_core";
+    local.release_code_patches_by_mod=[](const char*){++released;};
+    local.log_warn=[](const char*,const char*,const char*){};
+    host=&local;
+    uintptr_t cell=33;
+    patches.push_back({&cell,11,22});
+    assert(!rollback() && !released && patches.size()==1 && cell==33);
+    cell=22;
+    assert(rollback() && released==1 && patches.empty() && cell==11);
+    host=nullptr;
+    bridgeStopped.store(false); // only the synthetic serializer below, never the test EXE
+
     root=fs::absolute("isolated/mod");
     auto fixtures=fs::absolute("isolated/game");
     auto path=[&](std::string slot){auto f=fixtures/slot/"user.dat";fs::create_directories(f.parent_path());return f;};
@@ -259,9 +280,39 @@ int main(){
     nativeDeserialize=[](void*,const char*,bool){assert(false);return false;};
     open(slot);assert(!diskLoad(state,restored.data(),false));
     assert(get("existing","value",&v)&&v==42);
-    fixture.confirm_save_load=[](const char*,int){return 1;};
-    nativeDeserialize=[](void*,const char*,bool){return true;};
+    static YsXUiServiceV1 ui{};
+    ui.struct_size=sizeof(ui);
+    ui.version=1;
+    static int prompts=0;
+    static int decision=0, reads=0;
+    ui.confirm_load=[](const char* detail,const char* title,const char* accept){
+        assert(detail && *detail && title && *title && accept && !strcmp(accept,"继续读取"));
+        ++prompts;
+        return decision;
+    };
+    fixture.get_service=[](const char* name,uint32_t,uint32_t*)->const void*{
+        return !strcmp(name,YSX_UI_SERVICE_NAME)?&ui:nullptr;
+    };
+    fixture.confirm_save_load=[](const char*,int blocked){assert(!blocked);return 1;};
+    open(slot);assert(!diskLoad(state,restored.data(),false));
+    assert(prompts==1 && get("existing","value",&v) && v==42);
+    open(missing);assert(!diskLoad(state,damaged.data(),false));
+    assert(prompts==2 && get("existing","value",&v) && v==42);
+    decision=1;
+    nativeDeserialize=[](void*,const char*,bool){++reads;return true;};
+    open(missing);assert(diskLoad(state,damaged.data(),false));
+    assert(prompts==3 && reads==1 && !writable);
+    nativeDeserialize=[](void*,const char*,bool){++reads;return false;};
+    open(slot);assert(!diskLoad(state,restored.data(),false));
+    assert(prompts==4 && reads==2);
+    nativeDeserialize=[](void*,const char*,bool){++reads;return true;};
+    decision=-1;
     open(slot);assert(diskLoad(state,restored.data(),false));
+    assert(prompts==5 && reads==3);
+    ui.struct_size=offsetof(YsXUiServiceV1,confirm_load);
+    open(missing);assert(diskLoad(state,damaged.data(),false) && !writable);
+    open(slot);assert(diskLoad(state,restored.data(),false));
+    fixture.get_service=nullptr;
     assert(get("story","bell",&v)&&v==1);
     auto resaved=original;saveBuffer(state,resaved.data());
     assert(embedded::read(resaved.data(),resaved.size(),reread)==embedded::Result::Valid&&reread==expected);
@@ -279,6 +330,7 @@ int main(){
     host=nullptr;
     std::cout<<"PASS manifest round trip, cancel before deserialize, missing, disabled, failed, map, version, UUID and trilingual prompts\n";
 
+#ifndef YSX_SAVE_ONLY
     clear(state);
     static YsXRegistrationV1 registration{sizeof(YsXRegistrationV1),1,
         [](const char* id,const char* scene){return !strcmp(id,"puzzle")&&!strcmp(scene,"mp_mod_example")?1:0;},nullptr};
@@ -323,4 +375,5 @@ int main(){
     assert(!systems::leave(token)&&!query(state,wall));
     host=nullptr;
     std::cout<<"PASS virtual ability, registered map only, deny, grant, non-persistence and clear\n";
+#endif
 }

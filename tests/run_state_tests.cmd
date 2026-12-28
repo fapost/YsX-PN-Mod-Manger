@@ -14,7 +14,7 @@ cl "%REPO%\tests\manager_state_test.cpp" "%REPO%\src\aob_scanner.cpp" "%REPO%\sr
 manager_test.exe || goto fail
 cl "%REPO%\tests\world_state_test.cpp" /Fe:world_test.exe || goto fail
 world_test.exe || goto fail
-for %%t in (save asset content system saved_item) do (
+for %%t in (safety save asset content system saved_item) do (
     cl "%REPO%\tests\%%t_state_test.cpp" /Fe:%%t_test.exe /link /OPT:REF || goto fail
     %%t_test.exe || goto fail
 )

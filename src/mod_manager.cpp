@@ -3,9 +3,11 @@
 #endif
 #include "chs_mod_core.h"
 #include "photo_input.h"
+#include "compat_preflight.h"
 #include "ysx_core_abi.h"
 #include "ysx_mod_plugin.h"
 #include "ysx_ui_service.h"
+#include "ysx_music_service.h"
 #include "ysx_system_service.h"
 #include "ysx_world_service.h"
 #include "ysx_registration.h"
@@ -81,6 +83,7 @@ struct ModEntry {
     std::vector<std::string> requires_ids;
     bool has_plugin_dll = false;
     bool plugin_unloaded = false;
+    bool compat_failed = false;
     bool plugin_failed = false;
     bool plugin_degraded = false;
     bool removed_pending_restart = false;
@@ -161,7 +164,6 @@ struct LoadedPlugin {
     YsXMod_EarlyInit_Fn early_init_fn = nullptr;
     YsXMod_Init_Fn init_fn = nullptr;
     YsXMod_OnToggle_Fn on_toggle_fn = nullptr;
-    YsXMod_Shutdown_Fn shutdown_fn = nullptr;
     YsXModHostAPI api{};
     std::string id;
     std::string mod_dir;
@@ -240,12 +242,9 @@ void Host_LogError(const char* module, const char* code, const char* msg, int po
 void Host_RegisterPresentCallback(const char* mod_id, YsXMod_Present_Fn cb) {
     if (!mod_id || !mod_id[0]) return;
     const std::string key = ToLowerAscii(mod_id);
-    bool active = true;
-    {
-        std::lock_guard<std::mutex> vlock(g_vfs_cb_mtx);
-        auto ait = g_mod_active_for_vfs.find(key);
-        if (ait != g_mod_active_for_vfs.end()) active = ait->second;
-    }
+    std::lock_guard<std::mutex> vlock(g_vfs_cb_mtx);
+    auto ait = g_mod_active_for_vfs.find(key);
+    const bool active = ait != g_mod_active_for_vfs.end() && ait->second;
     std::lock_guard<std::mutex> lock(g_present_cb_mtx);
     for (auto it = g_present_cbs.begin(); it != g_present_cbs.end(); ) {
         if (it->mod_id == key) it = g_present_cbs.erase(it);
@@ -269,7 +268,7 @@ void Host_RegisterVfsResolver(const char* mod_id, YsXMod_VfsResolve_Fn cb) {
         int prio = 0;
         auto pit = g_mod_priorities.find(key);
         if (pit != g_mod_priorities.end()) prio = pit->second;
-        bool active = true;
+        bool active = false;
         auto ait = g_mod_active_for_vfs.find(key);
         if (ait != g_mod_active_for_vfs.end()) active = ait->second;
         g_vfs_cbs.push_back(VfsResolverEntry{std::string(mod_id), prio, active, cb});
@@ -319,9 +318,27 @@ struct RegisteredService {
 std::mutex g_services_mtx;
 std::vector<RegisteredService> g_services;
 
+bool HasPrimaryService(const CoreSpec& core) {
+    std::lock_guard<std::mutex> lock(g_services_mtx);
+    for (const auto& svc : g_services)
+        if (!_stricmp(svc.name.c_str(), core.service) && CoreFor(svc.mod_id) == &core &&
+            svc.iface_ptr && svc.version >= (!_stricmp(core.service, YSX_WORLD_SERVICE_NAME) ? YSX_WORLD_SERVICE_VERSION : 1u)) return true;
+    return false;
+}
+
 int Host_RegisterService(const char* mod_id, const char* service_name, uint32_t version, const void* iface_ptr) {
     if (!mod_id || !mod_id[0] || !service_name || !service_name[0] || version == 0 || !iface_ptr) {
         return 0;
+    }
+    for (const auto& core : kCores) {
+        if (_stricmp(core.service, service_name) || CoreFor(mod_id) == &core) continue;
+        // Older installations use save_core as the system service fallback.
+        if (_stricmp(service_name, "ysx.system") || _stricmp(mod_id, "save_core")) return 0;
+        std::lock_guard<std::mutex> lock(g_vfs_cb_mtx);
+        for (auto id : {core.id, core.legacy}) {
+            auto it = g_mod_active_for_vfs.find(id);
+            if (it != g_mod_active_for_vfs.end() && it->second) return 0;
+        }
     }
     std::string conflict_owner;
     {
@@ -402,7 +419,13 @@ void Host_ReleaseCodePatchesByMod(const char* mod_id) {
     std::lock_guard<std::mutex> lk(g_code_patches_mtx);
     g_code_patches.erase(
         std::remove_if(g_code_patches.begin(), g_code_patches.end(),
-                       [mod_id](const ClaimedCodePatch& cp) { return _stricmp(cp.mod_id.c_str(), mod_id) == 0; }),
+                       [mod_id](const ClaimedCodePatch& cp) {
+                           if (_stricmp(cp.mod_id.c_str(),mod_id)) return false;
+                           if (_stricmp(mod_id,"save_core") || !ysx_compat::published.load(std::memory_order_acquire))
+                               return true;
+                           return ysx_compat::CanReleaseSaveRange(
+                               reinterpret_cast<uintptr_t>(GetModuleHandleW(nullptr)),0xf06000,cp.start);
+                       }),
         g_code_patches.end());
 }
 
@@ -477,12 +500,14 @@ bool DispatchRegisteredHotkey(uint32_t vk_code) {
     if (GetKeyState(VK_CONTROL) & 0x8000) mods |= YSX_MOD_KEY_CTRL;
     if (GetKeyState(VK_MENU) & 0x8000)    mods |= YSX_MOD_KEY_ALT;
     if (GetKeyState(VK_SHIFT) & 0x8000)   mods |= YSX_MOD_KEY_SHIFT;
+    std::string owner;
     YsXMod_Hotkey_Fn cb = nullptr;
     void* ud = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_hotkeys_mtx);
         for (const auto& hk : g_hotkeys) {
             if (hk.vk_code == vk_code && hk.modifiers == mods) {
+                owner = ToLowerAscii(hk.mod_id);
                 cb = hk.callback;
                 ud = hk.user_data;
                 break;
@@ -490,11 +515,18 @@ bool DispatchRegisteredHotkey(uint32_t vk_code) {
         }
     }
     if (!cb) return false;
-    cb(vk_code, mods, ud);
+    {
+        std::lock_guard<std::mutex> lock(g_vfs_cb_mtx);
+        auto it = g_mod_active_for_vfs.find(owner);
+        if (it == g_mod_active_for_vfs.end() || !it->second) return false;
+    }
+    try { cb(vk_code, mods, ud); }
+    catch (...) { LogWarn("PLUGIN", "HOTKEY_EXCEPTION", "Hotkey callback threw"); return false; }
     return true;
 }
 
 const void* Host_GetService(const char* service_name, uint32_t min_version, uint32_t* out_version) {
+    if (out_version) *out_version = 0;
     if (!service_name || !service_name[0]) return nullptr;
     std::string owner_key;
     const void* ptr = nullptr;
@@ -658,6 +690,7 @@ uint32_t Host_GetCapFlags() {
 }
 
 int32_t Host_RegisterCustomLanguage(const YsXCustomLanguageDesc* desc) {
+    if (ysx_compat::Failed("language")) return -1;
     return RegisterCustomLanguage(desc);
 }
 
@@ -673,7 +706,7 @@ int Host_GetActiveLanguageProvider(char* out_mod_id, size_t out_cap) {
 const YsXUiServiceV1* GetValidatedUiServiceV1() {
     uint32_t ver = 0;
     const auto* ui = static_cast<const YsXUiServiceV1*>(Host_GetService(YSX_UI_SERVICE_NAME, 1u, &ver));
-    if (!ui || ver < 1u || ui->version < 1u || ui->struct_size < sizeof(YsXUiServiceV1)) {
+    if (!ui || ver < 1u || ui->struct_size < offsetof(YsXUiServiceV1, set_item_new) || ui->version != 1u) {
         return nullptr;
     }
     return ui;
@@ -682,7 +715,7 @@ const YsXUiServiceV1* GetValidatedUiServiceV1() {
 const YsXWorldServiceV1* GetValidatedWorldServiceV1() {
     uint32_t ver = 0;
     const auto* world = static_cast<const YsXWorldServiceV1*>(Host_GetService(YSX_WORLD_SERVICE_NAME, 1u, &ver));
-    if (!world || ver < 1u || world->version < 1u || world->struct_size < sizeof(YsXWorldServiceV1)) {
+    if (!world || ver < 1u || world->struct_size < sizeof(YsXWorldServiceV1) || world->version < 1u) {
         return nullptr;
     }
     return world;
@@ -726,7 +759,8 @@ void NotifyEffectiveModsChanged() {
         }
     }
     for (auto fn : fns) {
-        fn(rev);
+        try { fn(rev); }
+        catch (...) { LogWarn("PLUGIN", "REVISION_EXCEPTION", "Change callback threw"); }
     }
 }
 
@@ -766,6 +800,11 @@ void CleanupModHostResources(const char* mod_id) {
         if (world->unregister_by_mod) {
             world->unregister_by_mod(mod_id);
         }
+    }
+    const auto* music = static_cast<const YsXMusicV1*>(Host_GetService("ysx.music", 1, nullptr));
+    if (music && music->size >= offsetof(YsXMusicV1, release_owner) + sizeof(music->release_owner) &&
+        music->version == 1 && music->release_owner) {
+        music->release_owner(mod_id);
     }
     Host_UnregisterServicesByMod(mod_id);
     Host_UnregisterHotkeysByMod(mod_id);
@@ -959,7 +998,7 @@ void SyncVfsResolverStatesLocked() {
             std::lock_guard<std::mutex> plock(g_present_cb_mtx);
             for (auto& pcb : g_present_cbs) {
                 auto ait = g_mod_active_for_vfs.find(pcb.mod_id);
-                pcb.active = (ait != g_mod_active_for_vfs.end()) ? ait->second : true;
+                pcb.active = (ait != g_mod_active_for_vfs.end()) ? ait->second : false;
             }
         }
     }
@@ -1081,10 +1120,7 @@ bool LoadPluginUnlocked(const std::string& mod_id, const std::string& exe_dir, b
         if (!mod_hot_toggle) {
             g_session_restart_only_enabled[key] = false;
         }
-        Host_RegisterPresentCallback(mod_id.c_str(), nullptr);
-        Host_RegisterVfsResolver(mod_id.c_str(), nullptr);
-        Host_UnregisterModItemsByMod(mod_id.c_str());
-        Host_UnregisterServicesByMod(mod_id.c_str());
+        // State only. Failed initializers are revoked outside g_mods_mtx.
     };
 
     const std::wstring w_dll = Utf8ToWide(dll_path);
@@ -1108,7 +1144,6 @@ bool LoadPluginUnlocked(const std::string& mod_id, const std::string& exe_dir, b
     p->early_init_fn = reinterpret_cast<YsXMod_EarlyInit_Fn>(GetProcAddress(hm, "YsXMod_EarlyInit"));
     p->init_fn = reinterpret_cast<YsXMod_Init_Fn>(GetProcAddress(hm, "YsXMod_Init"));
     p->on_toggle_fn = reinterpret_cast<YsXMod_OnToggle_Fn>(GetProcAddress(hm, "YsXMod_OnToggle"));
-    p->shutdown_fn = reinterpret_cast<YsXMod_Shutdown_Fn>(GetProcAddress(hm, "YsXMod_Shutdown"));
 
     p->api.struct_size = sizeof(YsXModHostAPI);
     p->api.api_version = YSX_MOD_PLUGIN_API_VERSION;
@@ -1117,6 +1152,7 @@ bool LoadPluginUnlocked(const std::string& mod_id, const std::string& exe_dir, b
     p->api.exe_dir = p->exe_dir.c_str();
     p->api.initial_enabled = mod_enabled ? 1 : 0;
     p->api.scan_text = &Host_ScanText;
+    p->api.query_compat = &ysx_compat::Query;
     p->api.alloc_near_exec = &Host_AllocNearExec;
     p->api.log_info = &Host_LogInfo;
     p->api.log_warn = &Host_LogWarn;
@@ -1150,7 +1186,7 @@ bool LoadPluginUnlocked(const std::string& mod_id, const std::string& exe_dir, b
     p->api.unregister_hotkeys_by_mod = &Host_UnregisterHotkeysByMod;
     p->api.visit_save_packages = &Host_VisitSavePackages;
     p->api.confirm_save_load = &Host_ConfirmSaveLoad;
-    if (p->id == "photo_mode") {
+    if (key == "photo_mode") {
         p->api.set_photo_capture = [](int on){ g_photo_input.set(on != 0); };
         p->api.take_photo_command = []() -> uint32_t { return g_photo_input.take(); };
         p->api.photo_panel_open = []() -> int { return g_panel_open.load(); };
@@ -1160,7 +1196,13 @@ bool LoadPluginUnlocked(const std::string& mod_id, const std::string& exe_dir, b
     auto entry_fn = (early_phase && p->early_init_fn) ? p->early_init_fn : p->init_fn;
     if (entry_fn) {
         // Call third-party plugin init WITHOUT holding g_mods_mtx to prevent any reentrant deadlock.
-        bool ret_ok = (entry_fn(&p->api) != 0);
+        bool ret_ok = false;
+        try { ret_ok = entry_fn(&p->api) != 0; }
+        catch (...) { LogWarn("PLUGIN", "INIT_EXCEPTION", mod_id); }
+        if (const auto* core = CoreFor(key); ret_ok && core && !HasPrimaryService(*core)) {
+            LogWarn("PLUGIN", "MISSING_SERVICE", core->service);
+            ret_ok = false;
+        }
         bool self_reported_failed = false;
         {
             std::lock_guard<std::mutex> lk(g_mods_mtx);
@@ -1220,7 +1262,6 @@ bool LoadPluginUnlocked(const std::string& mod_id, const std::string& exe_dir, b
 
 struct PendingToggleItem {
     std::string key;
-    YsXMod_OnToggle_Fn fn = nullptr;
     bool enabled = false;
     uint64_t generation = 0;
     uint64_t instance_id = 0;
@@ -1305,7 +1346,7 @@ void DrainPluginToggleDispatcher() {
                 if (!p || !p->initialized || !p->on_toggle_fn) continue;
                 if (key_to_idx.find(kv.first) != key_to_idx.end()) continue;
                 if (!p->desired_enabled && p->delivered_enabled) {
-                    batch.push_back(PendingToggleItem{kv.first, p->on_toggle_fn, false, p->desired_gen, p->instance_id});
+                    batch.push_back(PendingToggleItem{kv.first, false, p->desired_gen, p->instance_id});
                 }
             }
 
@@ -1316,7 +1357,7 @@ void DrainPluginToggleDispatcher() {
                 if (it == g_plugins.end() || !it->second || !it->second->initialized || !it->second->on_toggle_fn) continue;
                 const auto& p = it->second;
                 if (!p->desired_enabled && p->delivered_enabled) {
-                    batch.push_back(PendingToggleItem{key, p->on_toggle_fn, false, p->desired_gen, p->instance_id});
+                    batch.push_back(PendingToggleItem{key, false, p->desired_gen, p->instance_id});
                 }
             }
 
@@ -1327,7 +1368,7 @@ void DrainPluginToggleDispatcher() {
                 if (it == g_plugins.end() || !it->second || !it->second->initialized || !it->second->on_toggle_fn) continue;
                 const auto& p = it->second;
                 if (p->desired_enabled && !p->delivered_enabled) {
-                    batch.push_back(PendingToggleItem{key, p->on_toggle_fn, true, p->desired_gen, p->instance_id});
+                    batch.push_back(PendingToggleItem{key, true, p->desired_gen, p->instance_id});
                 }
             }
         }
@@ -1370,7 +1411,8 @@ void DrainPluginToggleDispatcher() {
             }
 
             if (fn_to_call) {
-                fn_to_call(item.enabled ? 1 : 0);
+                try { fn_to_call(item.enabled ? 1 : 0); }
+                catch (...) { Host_ReportStatus(item.key.c_str(), YSX_MOD_STATUS_FAILED, "Toggle callback threw"); }
             }
 
             {
@@ -1664,7 +1706,8 @@ std::unordered_map<std::string, bool> LoadModsConfig(const std::string& cfg_path
             g_ui_lang_pref.store(static_cast<int>(ParseUiLangPref(v)), std::memory_order_release);
             return;
         }
-        cfg[k] = (v == "1" || v == "true" || v == "on" || v == "yes");
+        const auto value = ToLowerAscii(v);
+        cfg[ToLowerAscii(k)] = (value == "1" || value == "true" || value == "on" || value == "yes");
     });
     return cfg;
 }
@@ -1780,6 +1823,14 @@ void ValidateModsLocked() {
         m.blocked = false;
         m.status_reason.clear();
         if (m.is_core) continue;
+        const auto* core = CoreFor(m.id);
+        m.compat_failed = ysx_compat::Failed(core ? core->id : m.id.c_str()) ||
+            (core && !strcmp(core->id,"lang_core") && ysx_compat::Failed("language"));
+        if (m.compat_failed) {
+            m.blocked = true;
+            m.status_reason = L"EXE preflight";
+            continue;
+        }
         if (!m.min_host_version.empty()) {
             int req_maj = 0, req_min = 0;
             if (ParseMajorMinor(m.min_host_version, req_maj, req_min)) {
@@ -2154,7 +2205,7 @@ bool PublishEffectiveStateLocked(bool force_bump = false) {
     return CommitEffectiveModsRevLocked(force_bump);
 }
 
-void ScanModsLocked(bool /*load_plugins*/ = false, bool sync_live_toggles = false,
+void ScanModsLocked(bool sync_live_toggles = false,
                     std::vector<std::string>* out_removed_ids = nullptr) {
     struct PrevModSnapshot {
         std::string id;
@@ -2208,7 +2259,7 @@ void ScanModsLocked(bool /*load_plugins*/ = false, bool sync_live_toggles = fals
                 e.early_init = true;
                 e.index_override = false;
             }
-            auto it = cfg.find(e.id);
+            auto it = cfg.find(ToLowerAscii(e.id));
             if (it != cfg.end()) e.enabled = it->second;
             if (e.is_core || e.locked) {
                 e.enabled = true; // Core MOD Manager & core service MODs (core_ui, core_world) cannot be disabled
@@ -2499,8 +2550,10 @@ bool EnsureD3DResources(IDXGISwapChain* sc) {
     return true;
 }
 
-void EnsureCanvas(int w, int h) {
-    if (w == g_tex_w && h == g_tex_h && g_tex && g_mem_dc) return;
+bool EnsureCanvas(int w, int h) {
+    if (!g_dev || w <= 0 || h <= 0 || w > 16384 || h > 16384) return false;
+    if (w == g_tex_w && h == g_tex_h && g_tex && g_srv && g_mem_dc && g_bmp_bits) return true;
+    g_bmp_bits = nullptr;
     if (g_srv) { g_srv->Release(); g_srv = nullptr; }
     if (g_tex) { g_tex->Release(); g_tex = nullptr; }
     if (g_mem_dc && g_old_bmp) { SelectObject(g_mem_dc, g_old_bmp); g_old_bmp = nullptr; }
@@ -2517,11 +2570,15 @@ void EnsureCanvas(int w, int h) {
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
     g_mem_dc = CreateCompatibleDC(nullptr);
+    if (!g_mem_dc) return false;
     g_mem_bmp = CreateDIBSection(g_mem_dc, &bi, DIB_RGB_COLORS, &g_bmp_bits, nullptr, 0);
+    if (!g_mem_bmp || !g_bmp_bits) return false;
     g_old_bmp = SelectObject(g_mem_dc, g_mem_bmp);
+    if (!g_old_bmp) return false;
 
-    ysx_overlay::CreateDynamicBgraTexture(g_dev, w, h, &g_tex, &g_srv);
+    if (!ysx_overlay::CreateDynamicBgraTexture(g_dev, w, h, &g_tex, &g_srv)) return false;
     g_overlay_dirty.store(true);
+    return true;
 }
 
 void FillRectAlpha(int x, int y, int w, int h, uint32_t bgra) {
@@ -2815,6 +2872,36 @@ std::vector<DiagLine> BuildDiagLines(int tab, const std::vector<ModEntry>& all_m
             }
         }
     } else if (tab == 4) {
+        if (ysx_compat::published.load(std::memory_order_acquire)) {
+            const auto& snapshot=ysx_compat::startup;
+            out.push_back({tr(L"── 兼容性预检 v1 ──",L"-- Compatibility preflight v1 --",L"-- 互換性チェック v1 --"),col_hdr});
+            out.push_back({L"EXE SHA-256  "+Utf8ToWide(snapshot.digest.substr(0,16)),col_info});
+            using Source=ysx_compat::Profile::Source;
+            out.push_back({snapshot.profile.source==Source::Invalid ?
+                tr(L"规则无效，已停止相关功能",L"Invalid rules. Affected features stopped.",L"ルールが無効です") :
+                snapshot.profile.source==Source::External ? tr(L"外部规则",L"External rules",L"外部ルール") :
+                tr(L"内置规则",L"Built-in rules",L"組み込みルール"),snapshot.profile.source==Source::Invalid?col_err:col_info});
+            if (snapshot.digest!=ysx_compat::sample || ysx_compat::Failed("save_core"))
+                out.push_back({tr(L"扩展存档已停用。原版另存可能丢失 MOD 数据，请保留原存档。",
+                                  L"Save extension off. Keep the original slot. A new save may lose MOD data.",
+                                  L"拡張保存は無効です。元のセーブを保持してください。"),col_err});
+            for(const char* id:{"vfs","language","manager"}) {
+                const bool fail=ysx_compat::Failed(id);
+                out.push_back({Utf8ToWide(id)+(fail?tr(L"  直接失败",L"  failed",L"  失敗"):
+                    tr(L"  静态匹配",L"  matched",L"  一致")),fail?col_err:col_ok});
+            }
+            for (const auto& m:all_mods) {
+                if(m.is_core)continue;
+                const auto* c=CoreFor(m.id);
+                int status=snapshot.Query(c?c->id:m.id.c_str());
+                auto label=m.compat_failed || m.plugin_failed ? tr(L"直接失败",L"failed",L"失敗") :
+                    m.blocked ? tr(L"依赖或能力阻断",L"blocked",L"依存先が無効") :
+                    !m.enabled ? tr(L"已禁用",L"disabled",L"無効") :
+                    status==YSX_COMPAT_UNLISTED ? tr(L"无直接规则",L"no direct rule",L"直接ルールなし") :
+                    tr(L"静态匹配",L"matched",L"一致");
+                out.push_back({Utf8ToWide(m.id)+L"  "+label,m.compat_failed||m.plugin_failed?col_err:m.blocked?col_warn:col_info});
+            }
+        }
         out.push_back({tr(L"── 运行时 VFS 与追踪 ──", L"-- Runtime VFS & Trace --", L"-- VFSとトレース --"), col_hdr});
         const int idx_cnt = g_vfs_index_count.load(std::memory_order_acquire);
         const int rsv_cnt = g_vfs_cb_count.load(std::memory_order_acquire);
@@ -2928,9 +3015,7 @@ void PaintOverlay(int client_w, int client_h) {
     const int desc_pad_top = 29;
     const int desc_pad_bot = 10;
 
-    if (!g_mem_dc) {
-        EnsureCanvas(panel_w, 64);
-    }
+    if ((!g_mem_dc || !g_old_bmp) && !EnsureCanvas(panel_w, 64)) return;
 
     const int tab_bar_h = 30;
     std::vector<int> row_heights;
@@ -3011,7 +3096,7 @@ void PaintOverlay(int client_w, int client_h) {
     const int canvas_w = panel_w;
     const int canvas_h = panel_h;
 
-    EnsureCanvas(canvas_w, canvas_h);
+    if (!EnsureCanvas(canvas_w, canvas_h)) return;
     std::memset(g_bmp_bits, 0, static_cast<size_t>(canvas_w) * canvas_h * 4);
 
     if (!g_pos_inited) {
@@ -3285,8 +3370,8 @@ void PaintOverlay(int client_w, int client_h) {
         ForceRegionOpaqueText(0, py, panel_w, panel_h, 0xE6);
     }
 
-    ysx_overlay::UploadBgraTexture(g_ctx, g_tex, g_bmp_bits, canvas_w, canvas_h);
-    g_overlay_dirty.store(false);
+    if (ysx_overlay::UploadBgraTexture(g_ctx, g_tex, g_bmp_bits, canvas_w, canvas_h))
+        g_overlay_dirty.store(false);
 }
 
 bool PtInRectSimple(const RECT& r, int x, int y) {
@@ -3366,7 +3451,7 @@ void SetPanelOpen(bool open) {
         {
             std::lock_guard<std::mutex> lk(g_mods_mtx);
             ++g_cleanup_depth;
-            ScanModsLocked(false, true, &removed_ids);
+            ScanModsLocked(true, &removed_ids);
         }
         for (const auto& rid : removed_ids) {
             CleanupModHostResources(rid.c_str());
@@ -3719,12 +3804,12 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
 
         if (!g_panel_open.load()) {
             if (g_present_cb_count.load(std::memory_order_acquire) > 0 && g_dev && g_ctx) {
-                std::vector<YsXMod_Present_Fn> cbs;
+                std::vector<PresentCallbackEntry> cbs;
                 {
                     std::lock_guard<std::mutex> lock(g_present_cb_mtx);
                     cbs.reserve(g_present_cbs.size());
                     for (const auto& entry : g_present_cbs) {
-                        if (entry.active && entry.cb) cbs.push_back(entry.cb);
+                        if (entry.active && entry.cb) cbs.push_back(entry);
                     }
                 }
                 if (!cbs.empty()) {
@@ -3734,9 +3819,14 @@ HRESULT WINAPI Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags) {
                         w = static_cast<int>(sd.BufferDesc.Width);
                         h = static_cast<int>(sd.BufferDesc.Height);
                     }
-                    for (YsXMod_Present_Fn cb : cbs) {
+                    for (const auto& entry : cbs) {
                         ysx_overlay::D3D11StateGuard state_guard(g_ctx);
-                        cb(sc, g_dev, g_ctx, w, h);
+                        try { entry.cb(sc, g_dev, g_ctx, w, h); }
+                        catch (...) {
+                            Host_RegisterPresentCallback(entry.mod_id.c_str(), nullptr);
+                            if (entry.mod_id == "photo_mode") g_photo_input.set(false);
+                            LogWarn("PLUGIN", "PRESENT_EXCEPTION", entry.mod_id);
+                        }
                     }
                 }
             }
@@ -4075,12 +4165,13 @@ void LoadEarlyPluginsOnce() {
                       kHostVersionMajor, kHostVersionMinor);
         LogInfo("MODMGR", "CORE_INIT", ver_msg);
 
-        const bool vfs_ok = InstallGenericVfsHook();
+        ysx_compat::Initialize();
+        const bool vfs_ok = !ysx_compat::Failed("vfs") && InstallGenericVfsHook();
         if (!vfs_ok) {
             LogWarn("MODMGR", "E001", "Generic VFS hook was skipped; see log above.");
         }
         g_host_caps.vfs_available = IsGenericVfsAvailable();
-        g_host_caps.lang_registry_available = ProbeLanguageRegistry();
+        g_host_caps.lang_registry_available = !ysx_compat::Failed("language") && ProbeLanguageRegistry();
         g_host_caps.raw_input_hook_available = g_iat_raw_ok.load(std::memory_order_acquire);
         g_host_caps.qpc_hook_available = g_iat_qpc_ok.load(std::memory_order_acquire);
 
@@ -4097,7 +4188,7 @@ void LoadEarlyPluginsOnce() {
         std::vector<std::string> normal_ids;
         {
             std::lock_guard<std::mutex> lk(g_mods_mtx);
-            ResolveReturnToTitle();
+            if (!ysx_compat::Failed("manager")) ResolveReturnToTitle();
             g_host_caps.return_to_title_available = (g_ret_title_ready.load(std::memory_order_acquire));
 
             char caps_msg[256]{};
@@ -4384,6 +4475,7 @@ bool ResolveUnifiedVfsPath(const char* local_path, int mode, char* out_rel_path,
         }
     }
 
+    if (has_ovr && ovr_cand.rel_path.size() >= out_cap) has_ovr = false;
     // 2. Arbitrate active plugin VFS resolvers via immutable snapshot (zero per-call heap alloc)
     if (g_vfs_cb_count.load(std::memory_order_acquire) > 0) {
         std::shared_ptr<const VfsResolverVec> cbs_snap;
@@ -4405,10 +4497,15 @@ bool ResolveUnifiedVfsPath(const char* local_path, int mode, char* out_rel_path,
                     }
                 }
                 out_rel_path[0] = '\0';
-                if (r.cb(local_path, mode, out_rel_path, out_cap) != 0 && out_rel_path[0] != '\0') {
-                    if (provider) *provider = r.mod_id;
-                    return true;
+                int resolved = 0;
+                try { resolved = r.cb(local_path, mode, out_rel_path, out_cap); }
+                catch (...) { LogWarn("PLUGIN", "VFS_EXCEPTION", r.mod_id); }
+                if (!resolved || !out_rel_path[0] || !std::memchr(out_rel_path, 0, out_cap)) {
+                    out_rel_path[0] = '\0';
+                    continue;
                 }
+                if (provider) *provider = r.mod_id;
+                return true;
             }
         }
     }

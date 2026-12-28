@@ -2,6 +2,7 @@
 #define NOMINMAX
 #endif
 #include "chs_mod_core.h"
+#include "ysx_patch_transaction.h"
 #include "ysx_mod_plugin.h"
 
 #include <windows.h>
@@ -42,6 +43,7 @@ struct RegisteredLang {
 };
 
 // Lightweight atomic patch transaction for all language-table edits
+using ysx_patch::IsReadable;
 struct PatchRecord {
     std::string name;
     uintptr_t address = 0;
@@ -62,7 +64,7 @@ public:
 
     bool StageBytes(const char* name, uintptr_t addr, const void* new_data, size_t len,
                     const void* expected_orig = nullptr) {
-        if (!addr || !new_data || len == 0 || len > sizeof(PatchRecord::orig_bytes)) {
+        if (!new_data || len > sizeof(PatchRecord::orig_bytes) || !IsReadable(reinterpret_cast<const void*>(addr), len)) {
             return false;
         }
         PatchRecord rec{};
@@ -102,6 +104,11 @@ public:
         }
         for (auto& rec : records_) {
             if (rec.applied) continue;
+            const void* target = reinterpret_cast<const void*>(rec.address);
+            if (!IsReadable(target, rec.len) || std::memcmp(target, rec.orig_bytes, rec.len) != 0) {
+                if (out_failed_name) *out_failed_name = rec.name;
+                return false;
+            }
             DWORD old_prot = 0;
             if (!VirtualProtect(reinterpret_cast<void*>(rec.address), rec.len, PAGE_EXECUTE_READWRITE, &old_prot)) {
                 if (out_failed_name) *out_failed_name = rec.name;
@@ -160,18 +167,7 @@ private:
     bool committed_ = false;
 };
 
-bool IsReadable(const void* ptr, size_t len) {
-    if (!ptr || len == 0) return false;
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (!VirtualQuery(ptr, &mbi, sizeof(mbi))) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return false;
-    const DWORD prot = mbi.Protect & 0xFF;
-    if (prot == PAGE_NOACCESS || prot == PAGE_EXECUTE) return false;
-    const auto start = reinterpret_cast<uintptr_t>(ptr);
-    const auto region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
-    return start + len <= region_end;
-}
+
 
 bool SafeReadInt32(const void* ptr, int32_t* out_val) {
     if (!ptr || !out_val) return false;
@@ -243,8 +239,10 @@ bool IsValidOriginalLangEnumTable(uintptr_t begin, uintptr_t end, size_t& out_co
         if (entries[i].name[0] == '\0') return false;
         if (entries[i].value > max_val) max_val = entries[i].value;
     }
-    if (std::strcmp(entries[0].name, "Auto") != 0) return false;
-    if (std::strcmp(entries[1].name, "English") != 0) return false;
+    if (!IsReadable(entries[0].name, sizeof("Auto")) ||
+        std::memcmp(entries[0].name, "Auto", sizeof("Auto")) != 0) return false;
+    if (!IsReadable(entries[1].name, sizeof("English")) ||
+        std::memcmp(entries[1].name, "English", sizeof("English")) != 0) return false;
 
     out_count = count;
     out_max_enum = max_val;
@@ -259,13 +257,13 @@ bool IsValidOriginalMessTable(uintptr_t begin, uintptr_t end, size_t& out_count,
     if (count < 200 || count > 4096) return false;
     const auto* entries = reinterpret_cast<const LangEnumEntry*>(begin);
     if (!IsReadable(entries, sizeof(LangEnumEntry) * count)) return false;
-    if (!entries[0].name || !IsReadable(entries[0].name, 10)) return false;
-    if (std::strcmp(entries[0].name, "MESS_TEST") != 0) return false;
+    if (!IsReadable(entries[0].name, sizeof("MESS_TEST")) ||
+        std::memcmp(entries[0].name, "MESS_TEST", sizeof("MESS_TEST")) != 0) return false;
 
     bool has_eng_opt = false;
     for (size_t i = 0; i < count; ++i) {
-        if (entries[i].name && IsReadable(entries[i].name, 42) &&
-            std::strcmp(entries[i].name, "MESS_SETTINGS_OPTION_text_language_English") == 0) {
+        constexpr char key[] = "MESS_SETTINGS_OPTION_text_language_English";
+        if (IsReadable(entries[i].name, sizeof(key)) && std::memcmp(entries[i].name, key, sizeof(key)) == 0) {
             has_eng_opt = true;
             break;
         }

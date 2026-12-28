@@ -41,7 +41,7 @@ std::mutex publish;
 
 struct Pack{std::string id,dir;int32_t priority;};
 void collect(const YsXEffectiveModInfo* m,void* data){
-    if(m && !m->is_service && !m->index_override && m->mod_id && m->mod_dir)
+    if(m && m->struct_size>=offsetof(YsXEffectiveModInfo,provides_lang) && !m->is_service && !m->index_override && m->mod_id && m->mod_dir)
         static_cast<std::vector<Pack>*>(data)->push_back({m->mod_id,m->mod_dir,m->priority});
 }
 void refresh(uint64_t){
@@ -92,6 +92,10 @@ void refresh(uint64_t){
         bool take=!slots.empty() && std::none_of(slots.begin(),slots.end(),[&](const auto& k){
             return missing(k)||result->routes.count(k);
         });
+        if(!take && !slots.empty()){
+            host->log_warn("CORE_CHARACTER","SLOT_UNAVAILABLE",p.id.c_str());
+            continue;
+        }
         for(const auto& kv:files){
             auto path=kv.first;
             if(!standalone.empty()){
@@ -105,7 +109,6 @@ void refresh(uint64_t){
                     if(at!=std::string::npos)path.replace(at,standalone.size(),alias);
                 }
             }
-            if(!take && std::find(slots.begin(),slots.end(),kv.first)!=slots.end())continue;
             result->routes.emplace(path,Route{p.id,kv.second,!standalone.empty()});
         }
         if(take&&standalone.empty()){
@@ -146,7 +149,7 @@ int owner(const char* p,char* o,size_t n){return query(p,o,n,true);}
 YsXCharacterServiceV1 svc{sizeof(svc),1,owner};
 }
 extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api){
-    if(!api || api->api_version<11 || !api->register_service || !api->enumerate_effective_mods_snapshot ||
+    if(!YsXHasDiscoveryHost(api) || !api->get_service ||
        !api->register_effective_mods_changed_callback || !api->register_vfs_resolver)return 0;
     host=api;
     if(!api->register_service(api->mod_id,"ysx.character",1,&svc))return 0;

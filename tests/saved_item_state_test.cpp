@@ -39,6 +39,16 @@ int main(){
     state=slot;assert(item.syncNew(3)&&unread==0);
     auto other=item;other.owner="other";
     assert(!other.owned());
+    state["other/owned"]=0;
+    assert(!other.confirm(3));
+    state["other/owned"]=1;
+    assert(other.syncNew(4) && unread==1);
+    assert(item.syncNew(5) && unread==0);
+    auto invalid=item;
+    invalid.readKey="OWNED";
+    assert(!invalid.syncNew(5) && !invalid.confirm(5) && writes==1);
+    invalid.readKey=invalid.ownedKey;
+    assert(!invalid.confirm(5) && writes==1);
     u.struct_size=offsetof(YsXUiServiceV1,set_item_usable);
     assert(!item.setUsable(3,true)&&item.supportsNew());
     u.struct_size=offsetof(YsXUiServiceV1,set_item_new);

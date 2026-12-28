@@ -63,7 +63,7 @@ def exercise(game):
         prof.write_text('{"whitecat_ys9":"typo"}')
         invalid=run_cli('check','--game',game,'--profile',prof)
         assert invalid.returncode==1 and not json.loads(invalid.stdout)['ok']
-        prof.write_text(json.dumps({'whitecat_ys9': False}), encoding='utf-8')
+        prof.write_text(json.dumps({'whitecat_ys9': False, 'dana_karja': True}), encoding='utf-8')
         res = run_cli('check', '--game', game, '--profile', prof)
         assert res.returncode == 0, res.stdout + res.stderr
         rep = json.loads(res.stdout)
@@ -86,7 +86,7 @@ def exercise(game):
             return list(orig_pairs(path)) + [('badkind.broken', 'oops')]
         return orig_pairs(path)
     with patch.object(planner, 'pairs', broken_wc):
-        qrep = planner.check(game)
+        qrep = planner.check(game, profile={'dana_karja': True})
         assert qrep['ok'] is False
         assert 'whitecat_ys9' not in qrep['active_packages']
         assert 'mod_test_arena' not in qrep['active_packages']
@@ -102,7 +102,7 @@ def exercise(game):
             return list(orig_pairs(path)) + [('slot', 'asset/common/model/c0010.mdl')]
         return orig_pairs(path)
     with patch.object(planner, 'pairs', dup_asset):
-        crep = planner.check(game)
+        crep = planner.check(game, profile={'dana_karja': True})
         assert crep['ok'] is False
         assert 'dana_karja' in crep['active_packages']
         assert 'whitecat_ys9' not in crep['active_packages']
@@ -110,19 +110,22 @@ def exercise(game):
         assert any(q['package'] == 'whitecat_ys9' and q['stage'] == 'conflict' for q in crep['quarantined'])
 
     # 5. `ysx explain` resolves symbols, model stems, maps, word keys, character assets, and packages.
-    for key, expected_type in [
-        ('mod_test_arena/item.bell', 'symbol'),
-        ('c9011', 'symbol'),
-        ('mp_mod_arena', 'map'),
-        ('door.title', 'word'),
-        ('asset/common/model/c0010.mdl', 'character_asset'),
-        ('whitecat_ys9', 'package'),
-    ]:
-        er = run_cli('explain', key, '--game', game)
-        assert er.returncode == 0, f'explain failed for {key}: {er.stdout} {er.stderr}'
-        payload = json.loads(er.stdout)
-        assert payload['found'] is True
-        assert any(m['match_type'] == expected_type for m in payload['matches']), f'{key}: {payload}'
+    with tempfile.TemporaryDirectory() as directory:
+        profile = Path(directory)/'with_dana.json'
+        profile.write_text('{"dana_karja":true}')
+        for key, expected_type in [
+            ('mod_test_arena/item.bell', 'symbol'),
+            ('c9011', 'symbol'),
+            ('mp_mod_arena', 'map'),
+            ('door.title', 'word'),
+            ('asset/common/model/c0010.mdl', 'character_asset'),
+            ('whitecat_ys9', 'package'),
+        ]:
+            er = run_cli('explain', key, '--game', game, '--profile', profile)
+            assert er.returncode == 0, f'explain failed for {key}: {er.stdout} {er.stderr}'
+            payload = json.loads(er.stdout)
+            assert payload['found'] is True
+            assert any(m['match_type'] == expected_type for m in payload['matches']), f'{key}: {payload}'
 
     miss = run_cli('explain', 'nonexistent_symbol_xyz', '--game', game)
     assert miss.returncode == 1
@@ -198,7 +201,7 @@ def exercise(game):
                 ]
             return orig_pairs(path)
         with patch.object(planner, 'pairs', with_legacy_alias):
-            alias_rep = planner.check(game)
+            alias_rep = planner.check(game, profile={'dana_karja': True})
             assert alias_rep['ok'] and 'dana_karja' in alias_rep['active_packages'], alias_rep
 
         # Manual event_id must be rejected by both `ysx build` and `ysx pack`.

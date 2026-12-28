@@ -145,23 +145,9 @@ void LogError(const char* module, const char* code, const std::string& msg, bool
     }
 }
 
-AobResult ScanTextSection(const char* pattern_name, const char* ida_pattern) {
+static AobResult MatchBytes(const uint8_t* data, size_t size, const std::vector<int>& pat) {
     AobResult result{};
-
-    std::vector<int> pat;
-    if (!ParseIdaPattern(ida_pattern, pat)) {
-        LogError("AOB", "E201", std::string("Invalid pattern syntax for ") + pattern_name);
-        return result;
-    }
-
-    uintptr_t start = 0;
-    size_t size = 0;
-    if (!FindTextSection(GetModuleHandleW(nullptr), start, size) || size < pat.size()) {
-        LogError("AOB", "E202", std::string("Failed to locate .text section for ") + pattern_name);
-        return result;
-    }
-
-    const auto* data = reinterpret_cast<const uint8_t*>(start);
+    const auto start = reinterpret_cast<uintptr_t>(data);
     const size_t limit = size - pat.size();
     const size_t pat_len = pat.size();
 
@@ -190,6 +176,37 @@ AobResult ScanTextSection(const char* pattern_name, const char* ida_pattern) {
     result.match_count = hits;
     if (hits == 1) {
         result.address = first_hit;
+    }
+    return result;
+}
+
+AobResult ScanBytes(const uint8_t* data, size_t size, const char* ida_pattern) {
+    std::vector<int> pat;
+    if (!data || !ParseIdaPattern(ida_pattern, pat) || size < pat.size()) return {};
+    return MatchBytes(data, size, pat);
+}
+
+AobResult ScanTextSection(const char* pattern_name, const char* ida_pattern) {
+    AobResult result{};
+
+    std::vector<int> pat;
+    if (!ParseIdaPattern(ida_pattern, pat)) {
+        LogError("AOB", "E201", std::string("Invalid pattern syntax for ") + pattern_name);
+        return result;
+    }
+
+    uintptr_t start = 0;
+    size_t size = 0;
+    if (!FindTextSection(GetModuleHandleW(nullptr), start, size) || size < pat.size()) {
+        LogError("AOB", "E202", std::string("Failed to locate .text section for ") + pattern_name);
+        return result;
+    }
+
+    const auto* data = reinterpret_cast<const uint8_t*>(start);
+    result = MatchBytes(data, size, pat);
+    const auto hits = result.match_count;
+    const auto first_hit = result.address;
+    if (hits == 1) {
         char buf[128]{};
         std::snprintf(buf, sizeof(buf), "%s matched uniquely at 0x%llX",
                       pattern_name, static_cast<unsigned long long>(first_hit));

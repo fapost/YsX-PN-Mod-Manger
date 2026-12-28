@@ -64,7 +64,7 @@ void hide(U id){
     if(id==visible){visible=0;until=0;}
 }
 int render(const YsXUiRenderContext* ctx,U id,float x,float y,float box){
-    if(!ctx||!g_renderer.frame_rtv||GetCurrentThreadId()!=g_present_tid.load()||
+    if(!ctx||GetCurrentThreadId()!=g_present_tid.load()||!g_renderer.frame_rtv||
        !std::isfinite(x)||!std::isfinite(y)||!(box>0&&box<=8192))return 0;
     auto it=icons.find(id);if(it==icons.end())return 0;
     auto& e=it->second;

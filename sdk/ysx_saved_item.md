@@ -1,5 +1,7 @@
 # 按存档管理 MOD 道具
 
+声明键 item.* 由 Content 按包和发布代次解析。UI 编号只在本次注册期间有效，禁止用作存档键。切档或撤销后先检查内容就绪，再按 owner 和持久键重绑。持有键与已读键按 ASCII 忽略大小写后必须不同，重复时 syncNew 与 confirm 返回 false。
+
 C++17，包含 `ysx_saved_item.h`。从宿主取得 v1 的 `ysx.save` 和 `ysx.ui`，每个道具独立保存持有键、已读键和一个 GrantCursor。服务指针和键字符串须在整个使用期间有效。
 
 ```cpp
@@ -21,3 +23,5 @@ ysx::GrantCursor cursor{entry.grantSerial()};
 cl /nologo /utf-8 /std:c++17 /EHsc /Isdk tests\saved_item_state_test.cpp
 saved_item_state_test.exe
 ```
+
+[Documentation](../docs/README.md) · [Content services](../docs/CONTENT_SERVICES.md)

@@ -218,9 +218,9 @@ void CaptureCamera(uint8_t* cam_bytes) {
 
 }
 
-bool HasPhotoInput() {
-    return g_api && g_api->struct_size >= offsetof(YsXModHostAPI,photo_panel_open)+sizeof(g_api->photo_panel_open)
-        && g_api->set_photo_capture && g_api->take_photo_command && g_api->photo_panel_open;
+bool HasPhotoInput(const YsXModHostAPI* api = g_api) {
+    return api && api->struct_size >= offsetof(YsXModHostAPI,photo_panel_open)+sizeof(api->photo_panel_open)
+        && api->set_photo_capture && api->take_photo_command && api->photo_panel_open;
 }
 
 void TogglePhotoModeFromTrigger() {
@@ -247,7 +247,7 @@ void TogglePhotoModeFromTrigger() {
         g_cam.restore_needed = true;
         g_cam.rmb_dragging = false;
     }
-    if (HasPhotoInput()) g_api->set_photo_capture(next);
+    if (const auto* api=g_api; api && HasPhotoInput(api)) api->set_photo_capture(next);
     SyncRuntimeFlags();
     if (g_api && g_api->log_info) g_api->log_info("PHOTOMODE","MODE",
         next ? (HasPhotoInput() ? "Active, keyboard/mouse captured" : "Active, legacy polling") : "Exited, input released");

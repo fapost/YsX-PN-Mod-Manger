@@ -20,6 +20,31 @@ int main(int argc,char** argv){
     r->routes.at("asset\\common\\model\\c9011.mdl").needsPlan=true;
     assert(!resolve("asset/common/model/c9011.mdl",0,buf,sizeof buf));
     assert(resolve("asset/common/model/c0010.mdl",0,buf,sizeof buf));
+    YsXModHostAPI shortApi{};
+    shortApi.api_version=11;
+    assert(!YsXMod_Init(&shortApi));
+    fake.log_warn=fake.log_info;
+    fake.enumerate_effective_mods_snapshot=[](YsXMod_EnumMod_Fn cb,void* ctx){
+        YsXEffectiveModInfo info{};
+        info.struct_size=sizeof(info);
+        for(auto name:{"low","high"}){
+            info.priority=!strcmp(name,"high")?10:1;
+            info.mod_id=info.mod_dir=name;
+            cb(&info,ctx);
+        }
+        return generation;
+    };
+    for(auto name:{"low","high"}){
+        auto dir=fs::path(name);
+        fs::create_directories(dir/"override");
+        std::ofstream(dir/"character.ini")<<"required=body.mdl\nslot=body.mdl\n";
+        std::ofstream(dir/"override/body.mdl")<<name;
+        std::ofstream(dir/"override"/(std::string(name)+".dds"))<<name;
+    }
+    refresh(1);
+    assert(owner("body.mdl",buf,sizeof buf)&&!strcmp(buf,"high"));
+    assert(owner("high.dds",buf,sizeof buf));
+    assert(!owner("low.dds",buf,sizeof buf));
     if(argc==2){
         auto game=fs::absolute(argv[1]);
         dana=(game/"YsX PN Mod/mods/dana_karja").u8string();
