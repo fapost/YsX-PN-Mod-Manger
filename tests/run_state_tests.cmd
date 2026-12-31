@@ -26,6 +26,18 @@ cl "%REPO%\tests\music_test.cpp" /Fe:music_test.exe /link /OPT:REF || goto fail
 music_test.exe || goto fail
 cl "%REPO%\tests\resource_state_test.cpp" "%REPO%\src\aob_scanner.cpp" /Fe:resource_test.exe /link /OPT:REF user32.lib || goto fail
 resource_test.exe || goto fail
+cl "%REPO%\tests\camera_service_test.cpp" /Fe:camera_service_test.exe /link /OPT:REF || goto fail
+camera_service_test.exe || goto fail
+cl "%REPO%\tests\fish_tracker_test.cpp" /Fe:fish_tracker_test.exe /link /OPT:REF || goto fail
+fish_tracker_test.exe || goto fail
+cl "%REPO%\tests\mana_seed_shop_test.cpp" /Fe:mana_seed_shop_test.exe /link /OPT:REF || goto fail
+mana_seed_shop_test.exe || goto fail
+cl "%REPO%\tests\title_mods_test.cpp" /Fe:title_mods_test.exe /link /OPT:REF || goto fail
+title_mods_test.exe || goto fail
+cl "%REPO%\tests\item_ids_test.cpp" /Fe:item_ids_test.exe /link /OPT:REF || goto fail
+item_ids_test.exe || goto fail
+cl "%REPO%\tests\photo_input_test.cpp" /Fe:photo_input_test.exe /link /OPT:REF user32.lib || goto fail
+photo_input_test.exe || goto fail
 popd
 exit /b 0
 :fail

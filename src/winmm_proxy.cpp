@@ -262,7 +262,7 @@ DWORD WINAPI BootstrapWatchdogThread(LPVOID) {
 
 } // namespace
 
-// Full forwarding for all 23 unique WINMM.dll imports used by ysx_pn.exe, EOSSDK-Win64-Shipping.dll, and SDL2.dll
+// Forward game, SDL, EOS and Steam client multimedia imports to System32.
 extern "C" {
 
 #define FORWARD_WINMM(name, ret_type, params, args)                  \
@@ -271,6 +271,19 @@ extern "C" {
         static Fn fn = reinterpret_cast<Fn>(ResolveWinmm(#name));    \
         return fn ? fn args : static_cast<ret_type>(0);              \
     }
+
+// Steam client audio-device discovery
+FORWARD_WINMM(mixerOpen, MMRESULT, (LPHMIXER h, UINT id, DWORD_PTR cb, DWORD_PTR data, DWORD flags),
+              (h, id, cb, data, flags))
+FORWARD_WINMM(mixerClose, MMRESULT, (HMIXER h), (h))
+FORWARD_WINMM(mixerGetID, MMRESULT, (HMIXEROBJ h, LPUINT id, DWORD flags), (h, id, flags))
+FORWARD_WINMM(mixerGetDevCapsA, MMRESULT, (UINT_PTR id, LPMIXERCAPSA caps, UINT size), (id, caps, size))
+FORWARD_WINMM(mixerGetLineInfoA, MMRESULT, (HMIXEROBJ h, LPMIXERLINEA line, DWORD flags), (h, line, flags))
+FORWARD_WINMM(mixerGetLineControlsA, MMRESULT, (HMIXEROBJ h, LPMIXERLINECONTROLSA c, DWORD flags), (h, c, flags))
+FORWARD_WINMM(mixerGetControlDetailsA, MMRESULT, (HMIXEROBJ h, LPMIXERCONTROLDETAILS c, DWORD flags), (h, c, flags))
+FORWARD_WINMM(mixerSetControlDetails, MMRESULT, (HMIXEROBJ h, LPMIXERCONTROLDETAILS c, DWORD flags), (h, c, flags))
+FORWARD_WINMM(waveInMessage, MMRESULT, (HWAVEIN h, UINT msg, DWORD_PTR a, DWORD_PTR b), (h, msg, a, b))
+FORWARD_WINMM(waveOutMessage, MMRESULT, (HWAVEOUT h, UINT msg, DWORD_PTR a, DWORD_PTR b), (h, msg, a, b))
 
 // Timer (ysx_pn.exe, EOSSDK, SDL2)
 FORWARD_WINMM(timeGetTime, DWORD, (void), ())

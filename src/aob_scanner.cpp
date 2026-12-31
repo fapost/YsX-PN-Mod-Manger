@@ -11,6 +11,7 @@
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <unordered_map>
 
 namespace chs_mod {
 
@@ -43,6 +44,24 @@ namespace {
 std::mutex g_log_mutex;
 std::string g_cached_exe_dir;
 std::mutex g_exe_dir_mutex;
+std::mutex g_aob_cache_mutex;
+std::unordered_map<std::string, AobResult> g_aob_text_cache;
+
+std::string MakePatternCacheKey(const std::vector<int>& pat) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string key;
+    key.reserve(pat.size() * 2);
+    for (int b : pat) {
+        if (b < 0) {
+            key.push_back('?');
+            key.push_back('?');
+        } else {
+            key.push_back(kHex[(b >> 4) & 0xF]);
+            key.push_back(kHex[b & 0xF]);
+        }
+    }
+    return key;
+}
 
 void WriteLogLine(const char* level, const char* module, const char* code,
                   const std::string& msg) {
@@ -195,6 +214,15 @@ AobResult ScanTextSection(const char* pattern_name, const char* ida_pattern) {
         return result;
     }
 
+    const std::string cache_key = MakePatternCacheKey(pat);
+    {
+        std::lock_guard<std::mutex> lock(g_aob_cache_mutex);
+        auto it = g_aob_text_cache.find(cache_key);
+        if (it != g_aob_text_cache.end()) {
+            return it->second;
+        }
+    }
+
     uintptr_t start = 0;
     size_t size = 0;
     if (!FindTextSection(GetModuleHandleW(nullptr), start, size) || size < pat.size()) {
@@ -207,6 +235,10 @@ AobResult ScanTextSection(const char* pattern_name, const char* ida_pattern) {
     const auto hits = result.match_count;
     const auto first_hit = result.address;
     if (hits == 1) {
+        {
+            std::lock_guard<std::mutex> lock(g_aob_cache_mutex);
+            g_aob_text_cache.emplace(cache_key, result);
+        }
         char buf[128]{};
         std::snprintf(buf, sizeof(buf), "%s matched uniquely at 0x%llX",
                       pattern_name, static_cast<unsigned long long>(first_hit));

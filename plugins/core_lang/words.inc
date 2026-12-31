@@ -49,7 +49,7 @@ int catalogue(const char* owner,int32_t language,const char* provider,YsXWordSin
         if(!owner||!sink||!host||!host->enumerate_effective_mods_snapshot)return 0;
         Packages packages;
         host->enumerate_effective_mods_snapshot([](const YsXEffectiveModInfo* m,void* data){
-            if(m&&!m->is_service&&m->mod_id&&m->mod_dir)
+            if(m && m->mod_id && m->mod_dir && (!m->is_service || norm(m->mod_id)=="ui_core"))
                 static_cast<Packages*>(data)->emplace(norm(m->mod_id),fs::u8path(m->mod_dir));
         },&packages);
         auto target=norm(owner);auto base=packages.at(target);
@@ -63,6 +63,13 @@ int catalogue(const char* owner,int32_t language,const char* provider,YsXWordSin
         auto apply=[&](const Dict& values){
             for(auto& kv:values){
                 auto it=source.find(kv.first);
+                // A translation pack may describe a third-party mod absent at build time.
+                if(target=="ui_core" && kv.first.rfind("mod.",0)==0 && it==source.end()){
+                    auto field=kv.first.substr(kv.first.rfind('.')+1);
+                    require((field=="name"||field=="desc") && markers(kv.second).empty(),"invalid mod text");
+                    result[kv.first]=kv.second;
+                    continue;
+                }
                 require(it!=source.end()&&markers(it->second)==markers(kv.second),"unknown key or changed controls "+kv.first);
                 result[kv.first]=kv.second;
             }

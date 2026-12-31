@@ -1,6 +1,5 @@
 #pragma once
-#include "ysx_optional_api.h"
-#include "ysx_patch_transaction.h"
+#include "ysx_plugin_util.h"
 #include "ysx_system_service.h"
 #include <atomic>
 
@@ -29,11 +28,7 @@ void OnPresent(void*, void*, void*, int, int) {
 }
 
 void Report(int status, const char* reason) {
-    if (g_api->api_version >= 5 &&
-        g_api->struct_size >= offsetof(YsXModHostAPI, report_status) + sizeof(g_api->report_status) &&
-        g_api->report_status) {
-        g_api->report_status(g_api->mod_id, status, reason);
-    }
+    ysx_util::ReportStatus(g_api, status, reason);
 }
 
 bool Begin(const YsXModHostAPI* api) {
@@ -47,11 +42,7 @@ bool Begin(const YsXModHostAPI* api) {
 // Register only after the primary hook succeeds.
 void Bind(const char* key, const char* tag, const char* message) {
     const auto* api = g_api;
-    const YsXSystemV1* svc = nullptr;
-    if (api->api_version >= 9 &&
-        api->struct_size >= offsetof(YsXModHostAPI, get_service) + sizeof(api->get_service) && api->get_service) {
-        svc = static_cast<const YsXSystemV1*>(api->get_service("ysx.system", 1, nullptr));
-    }
+    const auto* svc = ysx_util::GetService<YsXSystemV1>(api, "ysx.system", 1u);
     if (CanCheck(svc) && svc->define_ability && svc->set_enabled) {
         system_api = svc;
         handle = svc->define_ability(api->mod_id, key, "assist.combat", nullptr, api->initial_enabled ? 1 : 0);
@@ -86,35 +77,7 @@ void Shutdown() {
 
 bool PatchJump(const char* tag, uintptr_t hook_addr, const uint8_t* expected, size_t len, uint8_t* stub,
                const std::vector<uint8_t>& code) {
-    if (len < 5) return false;
-    if (YsXCanClaimPatch(g_api) &&
-        !g_api->claim_code_patch(g_api->mod_id, hook_addr, len, tag)) {
-        return false;
-    }
-    if (std::memcmp(reinterpret_cast<const void*>(hook_addr), expected, len) != 0) return false;
-
-    const int64_t rel = static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub)) -
-                        static_cast<int64_t>(hook_addr + 5);
-    if (rel < INT32_MIN || rel > INT32_MAX) return false;
-
-    std::memcpy(stub, code.data(), code.size());
-    if (!ysx_patch::TightenExecPage(stub, 4096)) return false;
-
-    DWORD old_prot = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(hook_addr), len, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        return false;
-    }
-
-    std::vector<uint8_t> patch(len, 0x90);
-    patch[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    std::memcpy(patch.data() + 1, &rel32, 4);
-    std::memcpy(reinterpret_cast<void*>(hook_addr), patch.data(), len);
-
-    DWORD dummy = 0;
-    VirtualProtect(reinterpret_cast<void*>(hook_addr), len, old_prot, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(hook_addr), len);
-    return true;
+    return ysx_util::PatchRelJump(g_api, tag, hook_addr, expected, len, stub, code);
 }
 
 } // namespace assist

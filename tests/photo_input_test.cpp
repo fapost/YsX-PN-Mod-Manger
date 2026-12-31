@@ -83,10 +83,8 @@ int main() {
     void* methods[]={nullptr,nullptr,reinterpret_cast<void*>(&inspectView)};
     *reinterpret_cast<void***>(camera)=methods;
     *reinterpret_cast<float*>(camera+kCamOffEye)=125.f;
-    g_world_camera=camera;
-    alignas(16) unsigned char other[0x240]{};
-    Hook_MainCameraUpdate(other,0);
-    assert(!*reinterpret_cast<float*>(other+kCamOffFov));
+    YsXCameraCallbackContext null_ctx{};
+    assert(OnCameraServiceExclusive(&null_ctx, nullptr) == 0);
     g_draw_ui_fx=[](void*,unsigned,void*,void*,void*,void*){++draws;};
     for(unsigned layer=0;layer<=64;++layer)
         RenderPhotoUiFx(nullptr,layer,nullptr,nullptr,nullptr,nullptr);
@@ -102,11 +100,14 @@ int main() {
         RenderPhotoUiFx(nullptr,layer,nullptr,nullptr,nullptr,nullptr);
     assert(draws==91);
     puts("PASS: HUD effects hidden/shown, other passes forwarded");
+    YsXCameraCallbackContext cam_ctx{};
+    cam_ctx.struct_size=sizeof(cam_ctx);
+    cam_ctx.world_camera=camera;
     for(int j=0;j<2000;++j){
         RotatePhoto(18.f,12.f);
         if (j==1) g_cam.pitch=kPi/2;
         if (j==2) g_cam.pitch=-kPi/2;
-        Hook_MainCameraUpdate(camera,0);
+        assert(OnCameraServiceExclusive(&cam_ctx, nullptr) == 1);
         assert(*reinterpret_cast<float*>(camera+kCamOffEye)==125.f);
     }
     assert(matrixCount==2000);

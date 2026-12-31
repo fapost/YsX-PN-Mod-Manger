@@ -16,10 +16,13 @@
 #include <algorithm>
 #include "../../src/compat_image.h"
 #include "ysx_registration.h"
+#include "ysx_content_service.h"
+#include "registry.h"
 #include "ysx_system_service.h"
 #include "ysx_system_policy.h"
 #include "ysx_save_service.h"
 #include "ysx_ui_service.h"
+#include "ysx_plugin_util.h"
 namespace {
 namespace fs=std::filesystem;
 using U=uint32_t;
@@ -66,18 +69,18 @@ DWORD batchThread=0;
 U batchStart=0;
 bool canAllocate(){return !batchThread || batchThread==GetCurrentThreadId();}
 U bindKey(const char* owner,const char* key){
-    auto s=name(owner,key);if(s.empty()||s.rfind("@manifest/",0)==0)return 0;
+    auto s=name(owner,key);if(s.empty()||(s.rfind("@manifest/",0)==0||s.rfind("@itemids/",0)==0))return 0;
     std::lock_guard l(guard);auto i=handles.find(s);if(i!=handles.end())return i->second;
     if(!canAllocate()||keys.size()>=limit-first)return 0;
     U id=first+U(keys.size());keys.push_back(s);handles.emplace(s,id);return id;
 }
 int get(const char* owner,const char* key,int64_t* value){
     if(!value)return 0;
-    auto s=name(owner,key);if(s.rfind("@manifest/",0)==0)return 0;std::lock_guard l(guard);auto v=valueOf(s);
+    auto s=name(owner,key);if((s.rfind("@manifest/",0)==0||s.rfind("@itemids/",0)==0))return 0;std::lock_guard l(guard);auto v=valueOf(s);
     *value=v?*v:0;return v!=nullptr;
 }
 int set(const char* owner,const char* key,int64_t v){
-    auto s=name(owner,key);if(s.empty()||s.rfind("@manifest/",0)==0)return 0;
+    auto s=name(owner,key);if(s.empty()||(s.rfind("@manifest/",0)==0||s.rfind("@itemids/",0)==0))return 0;
     std::lock_guard l(guard);if(!writable)return 0;edits[s]=v;++revision;return 1;
 }
 std::map<std::string,uint64_t> scriptGrants;
@@ -127,7 +130,9 @@ void finishHandles(int commit){
     }
     batchThread=batchStart=0;
 }
-YsXSaveServiceV1 service{sizeof(service),1,bindKey,get,set,[](){return revision.load();},lastGrant,allocRuntimeHandle,querySessionState,setSessionObserver,beginHandles,finishHandles};
+int readVanillaFlag(uint32_t flag_id);
+uint32_t readVanillaItemCount(uint32_t item_id);
+YsXSaveServiceV1 service{sizeof(service),1,bindKey,get,set,[](){return revision.load();},lastGrant,allocRuntimeHandle,querySessionState,setSessionObserver,beginHandles,finishHandles,readVanillaFlag,readVanillaItemCount};
 std::string hash(const std::string& data){
     BCRYPT_ALG_HANDLE h=nullptr;unsigned char buf[32]{};
     if(BCryptOpenAlgorithmProvider(&h,BCRYPT_SHA256_ALGORITHM,nullptr,0)<0)return {};
@@ -376,6 +381,7 @@ Result read(const char* data,size_t bytes,Values& output){
 }
 
 #include "manifest.inc"
+#include "item_ids.inc"
 using Serialize=void(*)(void*,char*);
 using Deserialize=bool(*)(void*,const char*,bool);
 Serialize nativeSerialize=nullptr;
@@ -411,7 +417,9 @@ void saveBuffer(void* manager,char* data){
             state=captured;
         }
         if(host){
-            packages::attach(state,packages::local(),packages::mapOf(data));
+            auto installed=packages::local();
+            packages::attach(state,installed,packages::mapOf(data));
+            item_ids::snapshot(state,installed);
             std::lock_guard l(guard);
             if(encoded)captured=state;
         }
@@ -502,6 +510,7 @@ bool loadBuffer(void* manager,const char* data,bool mode,bool disk){
             disk=true;
         }
     }
+    std::string converted;
     if(disk&&host){
         try{
             bool repeat=false;
@@ -510,10 +519,19 @@ bool loadBuffer(void* manager,const char* data,bool mode,bool disk){
                 std::lock_guard l(guard);
                 repeat=!digest.empty()&&digest==loadedImage;
             }
-            if(!repeat&&!packages::preflight(data,file))return false;
+            Values state;
+            auto status=embedded::read(data,embedded::size,state);
+            if(status==embedded::Result::External && file.valid && file.hasBackup &&
+               embedded::fingerprint(file.values)==std::string(data+embedded::start(data,embedded::size)+12,64))
+                state=file.values;
+            const bool check=state.lower_bound(item_ids::prefix)!=state.end() &&
+                state.lower_bound(item_ids::prefix)->first.rfind(item_ids::prefix,0)==0;
+            bool risk=check&&!item_ids::translate(data,state,packages::local(),item_ids::content(),converted);
+            if(!repeat&&!packages::preflight(data,file,risk))return false;
+            if(!converted.empty())log("ITEM_ID_REMAP",file.slot+" translated inventory using published IDs");
         }catch(...){log("PREFLIGHT_ERROR","Cannot check save dependencies.",true);return false;}
     }
-    if(!nativeDeserialize(manager,data,mode))return false;
+    if(!nativeDeserialize(manager,converted.empty()?data:converted.data(),mode))return false;
     try{acceptBuffer(data,disk,std::move(file));}
     catch(...){
         {std::lock_guard l(guard);writable=false;encoded=false;current.clear();edits.clear();scriptGrants.clear();++revision;}
@@ -537,6 +555,35 @@ using Write=size_t(*)(void*,const void*,size_t);
 Query originalQuery;Change originalChange;Clear originalClear;Decode originalDecode;Encode originalEncode;
 Open originalOpen;Close originalClose;Destroy originalDestroy;Write originalWrite;
 uintptr_t image;
+static int sehReadVanillaFlag(uintptr_t img,uint32_t flag_id){
+    if(!img)return 0;
+    __try{
+        const uintptr_t g_app=*reinterpret_cast<const uintptr_t*>(img+0xd2a0e8);
+        if(!ysx_util::IsAlignedUserPtr(g_app))return 0;
+        const auto* head=*reinterpret_cast<const uint8_t* const*>(g_app+0x24578+0x08);
+        const uint8_t* node=ysx_util::FindMsvcRbTreeNode(head,flag_id>>3);
+        if(!node)return 0;
+        return (*reinterpret_cast<const uint8_t*>(node+0x20)&static_cast<uint8_t>(1u<<(flag_id&7u)))!=0?1:0;
+    }__except(EXCEPTION_EXECUTE_HANDLER){return 0;}
+}
+static uint32_t sehReadVanillaItemCount(uintptr_t img,uint32_t item_id){
+    if(!img)return 0;
+    __try{
+        const uintptr_t g_app=*reinterpret_cast<const uintptr_t*>(img+0xd2a0e8);
+        if(!ysx_util::IsAlignedUserPtr(g_app))return 0;
+        const auto* head=*reinterpret_cast<const uint8_t* const*>(g_app+0x26060);
+        const uint8_t* node=ysx_util::FindMsvcRbTreeNode(head,item_id);
+        return node?*reinterpret_cast<const uint32_t*>(node+0x20):0u;
+    }__except(EXCEPTION_EXECUTE_HANDLER){return 0u;}
+}
+int readVanillaFlag(uint32_t flag_id){
+    if(bridgeStopped.load(std::memory_order_acquire))return 0;
+    return sehReadVanillaFlag(image,flag_id);
+}
+uint32_t readVanillaItemCount(uint32_t item_id){
+    if(bridgeStopped.load(std::memory_order_acquire))return 0u;
+    return sehReadVanillaItemCount(image,item_id);
+}
 bool isActive(void* obj){
     return reinterpret_cast<uintptr_t>(obj)==*reinterpret_cast<uintptr_t*>(image+0xd2a0e8)+0x24578;
 }

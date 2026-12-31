@@ -29,3 +29,13 @@ EXPORTS
     joyGetNumDevs=Proxy_joyGetNumDevs
     joyGetPosEx=Proxy_joyGetPosEx
     joyGetDevCapsW=Proxy_joyGetDevCapsW
+    mixerOpen=Proxy_mixerOpen
+    mixerClose=Proxy_mixerClose
+    mixerGetID=Proxy_mixerGetID
+    mixerGetDevCapsA=Proxy_mixerGetDevCapsA
+    mixerGetLineInfoA=Proxy_mixerGetLineInfoA
+    mixerGetLineControlsA=Proxy_mixerGetLineControlsA
+    mixerGetControlDetailsA=Proxy_mixerGetControlDetailsA
+    mixerSetControlDetails=Proxy_mixerSetControlDetails
+    waveInMessage=Proxy_waveInMessage
+    waveOutMessage=Proxy_waveOutMessage

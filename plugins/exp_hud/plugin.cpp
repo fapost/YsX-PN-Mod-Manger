@@ -2,9 +2,8 @@
 #define NOMINMAX
 #endif
 #include "ysx_mod_plugin.h"
-#include "ysx_optional_api.h"
+#include "ysx_plugin_util.h"
 #include "ysx_ui_service.h"
-#include "ysx_patch_transaction.h"
 
 #include <windows.h>
 
@@ -48,6 +47,7 @@ using GetLevelEntryFn = const uint8_t* (*)(uint8_t* out_buf, uint32_t char_id, i
 using OnSetExpBarRatioFn = void (*)(void* widget, float ratio, void* status_rsi, uintptr_t ret_addr);
 
 const YsXModHostAPI* g_api = nullptr;
+const YsXUiServiceV1* g_ui = nullptr;
 std::string g_mod_dir;
 uintptr_t g_base = 0;
 uint8_t* g_hook_target = nullptr;
@@ -115,14 +115,7 @@ struct ExpState {
 };
 ExpState g_state;
 
-std::wstring Utf8ToWide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring out(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), out.data(), n);
-    return out;
-}
+using ysx_util::Utf8ToWide;
 
 float ReadIniFloatW(const wchar_t* sec, const wchar_t* key, float def_val, const wchar_t* path) {
     wchar_t buf[64]{};
@@ -207,24 +200,47 @@ static bool SafeReadExpInfo(void* rsi_ptr, GetLevelEntryFn fn,
     }
 }
 
-static bool SafeReadWidgetFlags(void* widget, uint64_t* ptr00, uint32_t* f6c, uint64_t* ptr20, float* root_alpha) {
+static bool SafeReadWidgetFlags(void* widget, uint64_t* ptr00, uint32_t* f6c, uint64_t* ptr20,
+                                bool* layout_vis, float* hud_alpha) {
     if (!widget) return false;
     __try {
         const uint8_t* w = static_cast<const uint8_t*>(widget);
-        *ptr00 = *reinterpret_cast<const uint64_t*>(w + 0x00);
+        const uint8_t* layout    = *reinterpret_cast<const uint8_t* const*>(w + 0x00);
         const uint8_t* root_node = *reinterpret_cast<const uint8_t* const*>(w + 0x08);
+        *ptr00 = reinterpret_cast<uint64_t>(layout);
         *ptr20 = *reinterpret_cast<const uint64_t*>(w + 0x20);
         *f6c   = *reinterpret_cast<const uint32_t*>(w + 0x6C);
-        if (root_node) {
-            float ra = *reinterpret_cast<const float*>(root_node + 0x68);
-            *root_alpha = (ra >= 0.0f && ra <= 1.0f) ? ra : 0.0f;
-        } else {
-            *root_alpha = 0.0f;
+        const bool lvis = layout && (*reinterpret_cast<const uint8_t*>(layout + 0xD9) != 0);
+        *layout_vis = lvis;
+        if (!lvis || !root_node) {
+            *hud_alpha = 0.0f;
+            return true;
         }
+        const float r68  = *reinterpret_cast<const float*>(root_node + 0x68);
+        const float r230 = *reinterpret_cast<const float*>(root_node + 0x230);
+        float alpha = (r68 >= 0.0f && r68 <= 1.0f ? r68 : 0.0f) *
+                      (r230 >= 0.0f && r230 <= 1.0f ? r230 : 0.0f);
+        // player_hpbar FadeIn/FadeOut animate /root/NullRoot (root's single child) at Node+0x230.
+        const uint8_t* const* children = *reinterpret_cast<const uint8_t* const* const*>(root_node + 0x258);
+        const uint64_t child_cnt       = *reinterpret_cast<const uint64_t*>(root_node + 0x260);
+        if (children && child_cnt >= 1 && child_cnt <= 64 && children[0]) {
+            const float na = *reinterpret_cast<const float*>(children[0] + 0x230);
+            alpha *= (na >= 0.0f && na <= 1.0f) ? na : 0.0f;
+        }
+        *hud_alpha = alpha;
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
     }
+}
+
+float QueryScreenFadeAlpha() {
+    if (g_ui &&
+        g_ui->struct_size >= offsetof(YsXUiServiceV1, get_screen_fade_alpha) + sizeof(g_ui->get_screen_fade_alpha) &&
+        g_ui->get_screen_fade_alpha) {
+        return g_ui->get_screen_fade_alpha();
+    }
+    return 0.0f;
 }
 
 void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret_addr) {
@@ -248,8 +264,10 @@ void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret
 
     uint64_t ptr00 = 0, ptr20 = 0;
     uint32_t f6c = 0;
+    bool layout_vis = false;
     float root_alpha = 0.0f;
-    bool w_ok = SafeReadWidgetFlags(widget, &ptr00, &f6c, &ptr20, &root_alpha);
+    bool w_ok = SafeReadWidgetFlags(widget, &ptr00, &f6c, &ptr20, &layout_vis, &root_alpha);
+    const float screen_fade = QueryScreenFadeAlpha();
 
     uint32_t char_id = 0, prev_thr = 0, next_thr = 0;
     int32_t lv = 0;
@@ -265,7 +283,8 @@ void OnSetExpBarRatio(void* widget, float ratio, void* status_rsi, uintptr_t ret
 
     const bool prev_vis = g_state.widget_visible;
     const bool not_title = (f6c >= 4); // verified live: title=3, in-game=7/8
-    const bool now_vis  = w_ok && (ptr20 != 0) && not_title && (root_alpha > 0.01f);
+    const bool now_vis  = w_ok && layout_vis && (ptr20 != 0) && not_title &&
+                          (root_alpha > 0.01f) && (screen_fade < 0.99f);
 
     if (w_ok) {
         g_state.w_f6c = f6c;
@@ -337,13 +356,8 @@ bool InstallHook() {
         return false;
     }
 
-    int32_t rel_get = 0;
-    int32_t rel_set = 0;
-    std::memcpy(&rel_get, reinterpret_cast<const void*>(call_site + 1), sizeof(rel_get));
-    std::memcpy(&rel_set, reinterpret_cast<const void*>(call_site + 0x50), sizeof(rel_set));
-
-    g_get_level_entry = reinterpret_cast<GetLevelEntryFn>(call_site + 5 + static_cast<intptr_t>(rel_get));
-    g_hook_target     = reinterpret_cast<uint8_t*>(call_site + 0x54 + static_cast<intptr_t>(rel_set));
+    g_get_level_entry = reinterpret_cast<GetLevelEntryFn>(ysx_util::ResolveRip(call_site + 5));
+    g_hook_target     = reinterpret_cast<uint8_t*>(ysx_util::ResolveRip(call_site + 0x54));
     g_hud_exp_ret     = call_site + 0x54;
 
     if (std::memcmp(g_hook_target, kExpectedPrologue, sizeof(kExpectedPrologue)) != 0) {
@@ -438,6 +452,7 @@ bool InstallHook() {
     FlushInstructionCache(GetCurrentProcess(), g_hook_target, 14);
 
     g_hook_installed = true;
+
     char hmsg[192]{};
     std::snprintf(hmsg, sizeof(hmsg),
                   "Hooked SetExpBarRatio via AOB (set=0x%llX get=0x%llX ret=0x%llX).",
@@ -460,7 +475,6 @@ void RemoveHook() {
 }
 
 // ---------- HUD Rendering Delegated to core_ui (ysx.ui v1) ----------
-const YsXUiServiceV1* g_ui = nullptr;
 uint32_t g_hud_layer_id = 0;
 YsXUiSurface* g_surface = nullptr;
 int g_surf_w = 0;
@@ -504,7 +518,10 @@ void OnRenderHudLayer(const YsXUiRenderContext* ctx, void*) {
     const HudConfig cfg = GetConfigSnapshot();
     const ULONGLONG timeout_ms = static_cast<ULONGLONG>(std::max(40, cfg.hud_timeout_ms));
     if (s.last_hud_tick_ms == 0 || (now - s.last_hud_tick_ms) > timeout_ms) return;
-    const float eff_alpha = cfg.require_widget_flag ? std::max(0.0f, std::min(1.0f, s.root_alpha)) : 1.0f;
+    const float fade_vis = std::max(0.0f, std::min(1.0f, 1.0f - QueryScreenFadeAlpha()));
+    const float eff_alpha = cfg.require_widget_flag
+        ? std::max(0.0f, std::min(1.0f, s.root_alpha * fade_vis))
+        : 1.0f;
     if (cfg.require_widget_flag && (!s.widget_visible || eff_alpha <= 0.01f)) return;
 
     const int cw = ctx->screen_width;
@@ -660,23 +677,16 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
     g_mod_dir = api->mod_dir ? api->mod_dir : "";
     g_enabled.store(api->initial_enabled != 0, std::memory_order_release);
 
-    if (api->api_version < 9u ||
-        api->struct_size < offsetof(YsXModHostAPI, get_service) + sizeof(api->get_service) ||
-        !api->get_service) {
-        LogWarn("OLD_HOST", "EXP HUD requires Host API >= v9 (Service Registry).");
-        return 0;
-    }
-
-    g_ui = static_cast<const YsXUiServiceV1*>(api->get_service(YSX_UI_SERVICE_NAME, 1u, nullptr));
+    g_ui = ysx_util::GetService<YsXUiServiceV1>(api, YSX_UI_SERVICE_NAME, 1u);
     if (!g_ui || !g_ui->register_hud_layer || !g_ui->create_surface || !g_ui->surface_present) {
         LogWarn("NO_CORE_UI", "Required service 'ysx.ui' v1 (core_ui) is not loaded.");
-        if (api->report_status) api->report_status(api->mod_id, YSX_MOD_STATUS_FAILED, "缺少 core_ui");
+        ysx_util::ReportStatus(api, YSX_MOD_STATUS_FAILED, "缺少 core_ui");
         return 0;
     }
 
     LoadConfig();
     if (!InstallHook()) {
-        if (api->report_status) api->report_status(api->mod_id, YSX_MOD_STATUS_FAILED, "Hook失败");
+        ysx_util::ReportStatus(api, YSX_MOD_STATUS_FAILED, "Hook失败");
         return 0;
     }
 

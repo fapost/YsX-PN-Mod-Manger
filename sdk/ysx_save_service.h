@@ -19,4 +19,8 @@ struct YsXSaveServiceV1 {
     // Serialized bootstrap transaction. Check both fields before use.
     uint32_t (*begin_handles)();
     void (*finish_handles)(int commit);
+    // Optional v1 tail: thread-safe read-only vanilla playthrough FlagStorage & InventoryMap queries.
+    // Check size >= offsetof(YsXSaveServiceV1, read_vanilla_item_count) + sizeof(read_vanilla_item_count).
+    int (*read_vanilla_flag)(uint32_t flag_id);
+    uint32_t (*read_vanilla_item_count)(uint32_t item_id);
 };

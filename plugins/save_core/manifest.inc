@@ -237,7 +237,7 @@ Check compare(const Values& state,const List& installed,const std::string& map){
     }
     return result;
 }
-bool preflight(const char* data,const Snapshot& file){
+bool preflight(const char* data,const Snapshot& file,bool itemRisk=false){
     const auto& t=promptStrings();
     Values state;
     auto status=embedded::read(data,embedded::size,state);
@@ -259,6 +259,12 @@ bool preflight(const char* data,const Snapshot& file){
                 result.blocked=true;
             }
         }
+    }
+    if(itemRisk){
+        result.blocked=true;
+        result.report+=std::string(t.accept)=="继续读取" ? "道具编号无法安全匹配。继续将使用原编号，可能出现错物。请勿覆盖原档。\n" :
+            std::string(t.accept)=="ロードを続ける" ? "アイテムIDを変換できません。元のIDで続行します。上書きしないでください。\n" :
+            "Item IDs cannot be matched. Continuing uses original IDs and may change items. Keep the original slot.\n";
     }
     if (result.report.empty()) return true;
     auto detail = file.slot + "\n" + result.report;

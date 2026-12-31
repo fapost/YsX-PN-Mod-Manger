@@ -1,5 +1,13 @@
 # Prepare a new private staging tree before either installation or packaging.
-param([string]$StageDir, [string]$SrcBuild, [string]$ContentBase, [switch]$CoreOnly)
+param(
+    [string]$StageDir,
+    [string]$SrcBuild,
+    [string]$ContentBase,
+    [switch]$CoreOnly,
+    [string[]]$ExcludeMods = @(),
+    [string]$UiCoreAssetsDir = "",
+    [string]$ToolsDir = ""
+)
 $ErrorActionPreference = "Stop"
 $plugRoot = Join-Path (Split-Path -Parent $PSScriptRoot) "plugins"
 if (-not $StageDir -or (Test-Path -LiteralPath $StageDir)) { throw "Staging requires a fresh directory" }
@@ -27,7 +35,8 @@ New-Item -ItemType Directory -Path $configDir -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot "resource_trace.ini") -Destination $configDir
 $cfgLines = @("mod_manager=1")
 $builtPlugins = Join-Path $srcBuild "plugins"
-Get-ChildItem -LiteralPath $builtPlugins -Directory | Where-Object { $_.Name -notin @("mod_manager","mod_test_arena","whitecat_ys9","whitecat_reward") } | Sort-Object Name | ForEach-Object {
+$excludeSet = @("mod_manager","mod_test_arena","whitecat_ys9","whitecat_reward") + $ExcludeMods
+Get-ChildItem -LiteralPath $builtPlugins -Directory | Where-Object { $_.Name -notin $excludeSet } | Sort-Object Name | ForEach-Object {
     $dll = Join-Path $_.FullName "plugin.dll"
     if (-not (Test-Path -LiteralPath $dll)) { return }
     $id = $_.Name -replace '^core_(ui|lang|content|character|world|system)$','$1_core'
@@ -46,8 +55,16 @@ Get-ChildItem -LiteralPath $builtPlugins -Directory | Where-Object { $_.Name -no
     if ($_.Name -eq "core_content" -and $ContentBase) {
         Copy-Item -LiteralPath $ContentBase -Destination (Join-Path $dstDir "base") -Recurse -Force
     }
+    if ($_.Name -eq "core_ui" -and $UiCoreAssetsDir -and (Test-Path -LiteralPath $UiCoreAssetsDir -PathType Container)) {
+        foreach ($sub in @("title", "camp")) {
+            $subSrc = Join-Path $UiCoreAssetsDir $sub
+            if (Test-Path -LiteralPath $subSrc -PathType Container) {
+                Copy-Item -LiteralPath $subSrc -Destination (Join-Path $dstDir $sub) -Recurse -Force
+            }
+        }
+    }
     $enableByDefault = ($folder -eq "core_mod")
-    foreach ($cfgName in @("mod.ini", "config.ini", "character.ini", "lang.ini", "content.ini", "bindings.ini", "animation_bindings.ini", "world_patch.ini", "systems.ini", "dialogue.ini", "words.ini", "translation.ini")) {
+    foreach ($cfgName in @("mod.ini", "config.ini", "camera.ini", "character.ini", "lang.ini", "content.ini", "bindings.ini", "animation_bindings.ini", "world_patch.ini", "systems.ini", "dialogue.ini", "words.ini", "translation.ini")) {
         $cfgSrc = Join-Path $srcMetaDir $cfgName
         if (Test-Path -LiteralPath $cfgSrc) {
             Copy-Item -LiteralPath $cfgSrc -Destination (Join-Path $dstDir $cfgName) -Force
@@ -67,6 +84,21 @@ Get-ChildItem -LiteralPath $builtPlugins -Directory | Where-Object { $_.Name -no
         Get-ChildItem -LiteralPath $locales -Filter "*.ini" -File | ForEach-Object {
             if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked locale" }
             Copy-Item -LiteralPath $_.FullName -Destination $localeOut -Force
+        }
+    }
+    $shaderDir = $srcMetaDir
+    $hasShaders = $true
+    foreach ($seg in @("override", "asset", "dx11", "shader")) {
+        $shaderDir = Join-Path $shaderDir $seg
+        if (!(Test-Path -LiteralPath $shaderDir -PathType Container)) { $hasShaders = $false; break }
+        if ((Get-Item -LiteralPath $shaderDir).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked shader dir" }
+    }
+    if ($hasShaders) {
+        $shaderOut = Join-Path $dstDir "override\asset\dx11\shader"
+        New-Item -ItemType Directory -Path $shaderOut -Force | Out-Null
+        Get-ChildItem -LiteralPath $shaderDir -Filter "*.fxo" -File | ForEach-Object {
+            if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked shader" }
+            Copy-Item -LiteralPath $_.FullName -Destination $shaderOut -Force
         }
     }
     # Only copy package-local assets explicitly referenced by content.ini.
@@ -94,6 +126,15 @@ Get-ChildItem -LiteralPath $builtPlugins -Directory | Where-Object { $_.Name -no
         }
     }
     $cfgLines += "$id=$(if ($enableByDefault) { 1 } else { 0 })"
+}
+
+if ($ToolsDir -and (Test-Path -LiteralPath $ToolsDir -PathType Container)) {
+    $toolsDst = Join-Path $stageDir "YsX PN Mod\tools"
+    New-Item -ItemType Directory -Path $toolsDst -Force | Out-Null
+    Get-ChildItem -LiteralPath $ToolsDir -File | ForEach-Object {
+        if ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked tool file" }
+        Copy-Item -LiteralPath $_.FullName -Destination $toolsDst -Force
+    }
 }
 
 Set-Content -LiteralPath (Join-Path $stageDir "YsX PN Mod\mods.cfg") -Value ($cfgLines -join "`r`n") -Encoding UTF8

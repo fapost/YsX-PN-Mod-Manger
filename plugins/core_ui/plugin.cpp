@@ -2,15 +2,23 @@
 #define NOMINMAX
 #endif
 #include "ysx_mod_plugin.h"
+#include "ysx_plugin_util.h"
 #include "ysx_ui_service.h"
+#include "ysx_camera_service.h"
+#include "ysx_camera_arbiter.h"
 #include "ysx_overlay_quad.h"
 #include "ysx_patch_transaction.h"
+#include "icon_uv_fix.h"
+#include "dxbc_occlusion.h"
 
 #include <windows.h>
+#include <Xinput.h>
+#pragma comment(lib,"xinput9_1_0.lib")
 #include "ysx_item_image.h"
 #include "ysx_media_service.h"
 #include <map>
 #include <filesystem>
+#include <fstream>
 #include <wincodec.h>
 #include <wrl/client.h>
 #pragma comment(lib,"windowscodecs.lib")
@@ -147,40 +155,7 @@ uintptr_t ResolveRipMemTarget(uintptr_t instr_addr, size_t disp_offset, size_t i
 
 bool StageNearDetour(ysx_patch::PatchTransaction& tx, const char* name,
                      uintptr_t target, size_t stolen_len, void* hook_fn, void** out_orig) {
-    if (!g_api || !g_api->alloc_near_exec || !target || stolen_len < 5 || stolen_len > 32 || !hook_fn || !out_orig) {
-        return false;
-    }
-    uint8_t* stub = reinterpret_cast<uint8_t*>(g_api->alloc_near_exec(target, 96));
-    if (!stub) return false;
-
-    stub[0] = 0xFF;
-    stub[1] = 0x25;
-    std::memset(stub + 2, 0, 4);
-    const uint64_t hk_addr = reinterpret_cast<uint64_t>(hook_fn);
-    std::memcpy(stub + 6, &hk_addr, sizeof(hk_addr));
-
-    uint8_t* orig_tramp = stub + 16;
-    std::memcpy(orig_tramp, reinterpret_cast<const void*>(target), stolen_len);
-    orig_tramp[stolen_len + 0] = 0xFF;
-    orig_tramp[stolen_len + 1] = 0x25;
-    std::memset(orig_tramp + stolen_len + 2, 0, 4);
-    const uint64_t resume_addr = static_cast<uint64_t>(target + stolen_len);
-    std::memcpy(orig_tramp + stolen_len + 6, &resume_addr, sizeof(resume_addr));
-
-    ysx_patch::TightenExecPage(stub, 96);
-
-    const int64_t rel = reinterpret_cast<int64_t>(stub) - static_cast<int64_t>(target + 5);
-    if (rel < INT32_MIN || rel > INT32_MAX) return false;
-
-    uint8_t patch[32];
-    std::memset(patch, 0x90, stolen_len);
-    patch[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    std::memcpy(patch + 1, &rel32, sizeof(rel32));
-
-    if (!tx.StageBytes(name, target, patch, stolen_len)) return false;
-    *out_orig = orig_tramp;
-    return true;
+    return ysx_util::StageNearDetour(g_api, tx, name, target, stolen_len, hook_fn, out_orig);
 }
 
 void SetNodeHidden(void* node, bool hidden) {
@@ -664,6 +639,77 @@ bool InstallEmptyShopGuard() {
     };
     return redirectZero("shop_missing_list", 0x1A) &&
            redirectZero("shop_empty_list", 0x23) && g_empty_shop_tx.ApplyAll();
+}
+
+// Dynamic resolution-independent UV scaling for inline message/reward icons (GetIconUvRect @ 0x7223C0).
+// Vanilla TableB hardcodes 1x cell sizes (e.g. 128x128 for ui_item_icon); 2x HD atlases double the
+// computed column count and sample only the top-left quarter unless cell_w/cell_h scale with texture size.
+using GetIconUvRect_Fn = float* (__fastcall*)(void* mapper, float* out_rect, uint32_t atlas_id, uint32_t icon_idx);
+ysx_patch::PatchTransaction g_icon_uv_tx;
+GetIconUvRect_Fn g_orig_get_icon_uv_rect = nullptr;
+uintptr_t g_icon_uv_app_slot = 0;
+uintptr_t g_icon_uv_dx_slot = 0;
+
+bool SehReadIconAtlasDims(uintptr_t app_slot, uintptr_t dx_slot, uint32_t atlas_id,
+                          uint32_t* out_w, uint32_t* out_h) {
+    if (!app_slot || !out_w || !out_h) return false;
+    __try {
+        const auto* app = *reinterpret_cast<const uint8_t* const*>(app_slot);
+        if (!app) return false;
+        const auto* ui_mgr = *reinterpret_cast<const uint8_t* const*>(app + 0x3F8);
+        if (!ui_mgr) return false;
+        const auto* head = *reinterpret_cast<const uint8_t* const*>(ui_mgr + 0x688);
+        const uint8_t* tex = nullptr;
+        if (const uint8_t* node = ysx_util::FindMsvcRbTreeNode(head, atlas_id, 0x20)) {
+            tex = *reinterpret_cast<const uint8_t* const*>(node + 0x28);
+        }
+        if (!tex && dx_slot) {
+            const auto* dx_mgr = *reinterpret_cast<const uint8_t* const*>(dx_slot);
+            if (dx_mgr) tex = *reinterpret_cast<const uint8_t* const*>(dx_mgr + 0xEA6D8);
+        }
+        if (!tex) return false;
+        *out_w = *reinterpret_cast<const uint32_t*>(tex + 0x1C);
+        *out_h = *reinterpret_cast<const uint32_t*>(tex + 0x20);
+        return (*out_w > 0u && *out_h > 0u);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+float* __fastcall Hook_GetIconUvRect(void* mapper, float* out_rect, uint32_t atlas_id, uint32_t icon_idx) {
+    float* ret = g_orig_get_icon_uv_rect(mapper, out_rect, atlas_id, icon_idx);
+    if (ret && atlas_id < 7u && ret[2] > 0.0f && ret[3] > 0.0f) {
+        uint32_t tex_w = 0, tex_h = 0;
+        if (SehReadIconAtlasDims(g_icon_uv_app_slot, g_icon_uv_dx_slot, atlas_id, &tex_w, &tex_h)) {
+            ysx_icon_uv::RescaleIconUvRect(atlas_id, tex_w, tex_h, ret);
+        }
+    }
+    return ret;
+}
+
+bool InstallIconUvScaleHook() {
+    if (!g_api || !g_api->scan_text || !g_api->alloc_near_exec) return false;
+    size_t matches = 0;
+    const uintptr_t fn = g_api->scan_text(
+        "ui_get_icon_uv_rect",
+        "4C 8B DC 49 89 5B 08 49 89 6B 18 49 89 73 20 57 48 81 EC 80 00 00 00 41 8B D9 41 8B",
+        &matches);
+    if (!fn || matches != 1) return false;
+    const auto* p_app = reinterpret_cast<const uint8_t*>(fn + 0x169);
+    const auto* p_dx  = reinterpret_cast<const uint8_t*>(fn + 0x1BD);
+    if (p_app[0] != 0x48 || p_app[1] != 0x8B || p_app[2] != 0x05 ||
+        p_dx[0]  != 0x48 || p_dx[1]  != 0x8B || p_dx[2]  != 0x05) {
+        return false;
+    }
+    g_icon_uv_app_slot = ResolveRipMemTarget(fn + 0x169, 3, 7);
+    g_icon_uv_dx_slot  = ResolveRipMemTarget(fn + 0x1BD, 3, 7);
+    if (!g_icon_uv_tx.Begin()) return false;
+    if (!StageNearDetour(g_icon_uv_tx, "get_icon_uv_rect", fn, 15,
+                         reinterpret_cast<void*>(&Hook_GetIconUvRect),
+                         reinterpret_cast<void**>(&g_orig_get_icon_uv_rect))) {
+        return false;
+    }
+    return g_icon_uv_tx.ApplyAll();
 }
 
 bool InstallModItemTabHooks() {
@@ -1195,6 +1241,11 @@ int Svc_SurfacePresent(const YsXUiRenderContext* ctx, YsXUiSurface* surface,
 
 #include "item_image.inc"
 #include "save_prompt.inc"
+#include "../../src/title_mods.h"
+#include "ysx_word_service.h"
+#include "title_mods.inc"
+#include "ui_queries.inc"
+#include "camera_service.inc"
 void OnSharedPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, int cw, int ch) {
     if (!swapchain_ptr || !device_ptr || !context_ptr || cw <= 0 || ch <= 0) return;
 
@@ -1202,6 +1253,7 @@ void OnSharedPresent(void* swapchain_ptr, void* device_ptr, void* context_ptr, i
     std::unique_lock<std::mutex> frame(g_frame_lock, std::try_to_lock);
     if (!frame || g_stopping) return;
     save_prompt::pump();
+    ui_queries::PumpPendingAnnounces();
     auto layers = HudSnapshot();
     if (layers.empty() && GetTickCount64() >= image::until.load()) return;
 
@@ -1279,6 +1331,15 @@ const YsXUiServiceV1 g_ui_service = {
     &Svc_SetItemUsable,
     nullptr, // Retired two-step prompt. Older clients use the host confirmation.
     &save_prompt::confirm,
+    &ui_queries::Svc_GetScreenFadeAlpha,
+    &ui_queries::Svc_GetSeaChartState,
+    &ui_queries::Svc_GetGameTextName,
+    &ui_queries::Svc_ShowAnnounce,
+    &title_mods::registerListMenuHook,
+    &title_mods::unregisterListMenuHook,
+    &title_mods::unregisterListMenuHooksByMod,
+    &ui_queries::Svc_OpenShopMenu,
+    &ui_queries::Svc_IsMainMenuOpen,
 };
 
 } // namespace
@@ -1301,6 +1362,8 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
         LogInfo("INIT_SKIP", "Core UI is disabled in mods.cfg; skipping hook installation.");
         return 1;
     }
+
+    ui_queries::Init(api);
 
     const bool item_tab_ok = InstallModItemTabHooks();
     if (g_item_tab_tx.RollbackFailed()) return 0;
@@ -1328,8 +1391,20 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
         return 0;
     }
 
+    if (item_tab_ok && title_mods::install()) LogInfo("TITLE_READY", "Native title menu registered.");
+    else LogWarn("TITLE_DISABLED", "Native title preview unavailable; F8 retained.");
+    if (camera_core::Install(api)) {
+        char cmsg[96]{};
+        std::snprintf(cmsg, sizeof(cmsg), "Shared camera service (ysx.camera v1) active (caps=0x%X).",
+                      camera_core::Svc_GetCapabilities());
+        LogInfo("CAMERA_READY", cmsg);
+    } else {
+        LogWarn("CAMERA_SKIP", "Shared camera service unavailable; camera plugins fall back.");
+    }
     if (shop_ok) LogInfo("SHOP_EMPTY_OK", "Empty shop selection guard active.");
     else LogWarn("SHOP_EMPTY_SKIP", "Shop guard unavailable. Native shop left unchanged.");
+    if (InstallIconUvScaleHook()) LogInfo("ICON_UV_OK", "Resolution-independent HD inline icon UV scaling active.");
+    else LogWarn("ICON_UV_SKIP", "Inline icon UV hook unavailable; using native 1x cell sizes.");
     LogInfo("INIT_OK", item_tab_ok
         ? "Core UI service (ysx.ui v1) ready: Item Menu MOD tab + Shared DX11 HUD Renderer."
         : "Core UI service (ysx.ui v1) ready: Shared DX11 HUD Renderer (Item Menu MOD tab unavailable).");
@@ -1346,12 +1421,19 @@ extern "C" __declspec(dllexport) void YsXMod_Shutdown(void) {
     std::lock_guard<std::mutex> frame(g_frame_lock);
     g_stopping = true;
     save_prompt::stop();
+    if (g_api && g_api->register_vfs_resolver) g_api->register_vfs_resolver(g_api->mod_id, nullptr);
+    title_mods::captureWheel(false);
+    title_mods::clearListMenuHooks();
+    camera_core::Shutdown();
+    ui_queries::Shutdown();
+    if (!title_mods::transaction.Rollback()) LogWarn("ROLLBACK_FAILED", "Title menu restore failed.");
     {
         std::lock_guard<std::mutex> lock(g_hud_lock);
         g_hud_layers.clear();
     }
+    const bool icon_uv_restored = g_icon_uv_tx.Rollback();
     const bool shop_restored = g_empty_shop_tx.Rollback();
-    if (!g_item_tab_tx.Rollback() || !shop_restored) LogWarn("ROLLBACK_FAILED", "UI restore incomplete. Restart required.");
+    if (!g_item_tab_tx.Rollback() || !shop_restored || !icon_uv_restored) LogWarn("ROLLBACK_FAILED", "UI restore incomplete. Restart required.");
     g_item_tab_installed.store(false, std::memory_order_release);
     image::shutdown();
     ReleaseSharedRenderer();

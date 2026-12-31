@@ -53,7 +53,7 @@ try {
             }
         }
         $exists = [IO.File]::Exists($dest)
-        if ($exists -and $file.Name -in @("config.ini","character.ini","resource_trace.ini")) { continue }
+        if ($exists -and $file.Name -in @("config.ini","camera.ini","character.ini","resource_trace.ini")) { continue }
         $hash = (Get-FileHash -LiteralPath $file.FullName).Hash
         if ($exists -and (Get-FileHash -LiteralPath $dest).Hash -eq $hash) { continue }
         [pscustomobject]@{ source=$file.FullName; dest=$dest; previous=(Join-Path $backup $rel)

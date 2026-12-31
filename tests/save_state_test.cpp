@@ -376,4 +376,47 @@ int main(){
     host=nullptr;
     std::cout<<"PASS virtual ability, registered map only, deny, grant, non-persistence and clear\n";
 #endif
+
+    // Verify read-only vanilla FlagStorage & InventoryMap tail queries on synthetic RB-trees
+    {
+        struct alignas(8) FakeRbNode {
+            FakeRbNode* left;
+            FakeRbNode* parent;
+            FakeRbNode* right;
+            uint8_t color;
+            uint8_t is_nil;
+            uint8_t pad[2];
+            uint32_t key;
+            uint32_t val;
+        };
+        static_assert(offsetof(FakeRbNode, is_nil) == 0x19 && offsetof(FakeRbNode, key) == 0x1C && offsetof(FakeRbNode, val) == 0x20);
+        std::vector<uint8_t> fake_app(0x27000, 0);
+        FakeRbNode flag_head{}, flag_node{};
+        flag_head.is_nil = 1; flag_head.parent = &flag_node;
+        flag_node.left = &flag_head; flag_node.right = &flag_head; flag_node.parent = &flag_head;
+        flag_node.key = 1005u >> 3; // byte index for flag 1005
+        flag_node.val = 1u << (1005u & 7u);
+        auto* flag_head_ptr = &flag_head;
+        std::memcpy(fake_app.data() + 0x24578 + 0x08, &flag_head_ptr, sizeof(flag_head_ptr));
+
+        FakeRbNode inv_head{}, inv_node{};
+        inv_head.is_nil = 1; inv_head.parent = &inv_node;
+        inv_node.left = &inv_head; inv_node.right = &inv_head; inv_node.parent = &inv_head;
+        inv_node.key = 777u;
+        inv_node.val = 3u;
+        auto* inv_head_ptr = &inv_head;
+        std::memcpy(fake_app.data() + 0x26060, &inv_head_ptr, sizeof(inv_head_ptr));
+
+        uintptr_t app_addr = reinterpret_cast<uintptr_t>(fake_app.data());
+        image = reinterpret_cast<uintptr_t>(&app_addr) - 0xd2a0e8;
+        assert(service.read_vanilla_flag(1005u) == 1);
+        assert(service.read_vanilla_flag(1004u) == 0);
+        assert(service.read_vanilla_flag(9999u) == 0);
+        assert(service.read_vanilla_item_count(777u) == 3u);
+        assert(service.read_vanilla_item_count(778u) == 0u);
+        bridgeStopped.store(true);
+        assert(service.read_vanilla_flag(1005u) == 0 && service.read_vanilla_item_count(777u) == 0u);
+        bridgeStopped.store(false);
+        std::cout<<"PASS read-only vanilla flag & inventory tail queries\n";
+    }
 }

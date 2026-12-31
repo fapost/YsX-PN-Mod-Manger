@@ -2,9 +2,9 @@
 #define NOMINMAX
 #endif
 #include "ysx_mod_plugin.h"
-#include "ysx_optional_api.h"
-#include "ysx_patch_transaction.h"
+#include "ysx_plugin_util.h"
 #include "ysx_ui_service.h"
+#include "ysx_camera_service.h"
 
 #include <windows.h>
 #include "hotkeys.h"
@@ -32,6 +32,8 @@ constexpr float kRadToDeg = 180.0f / kPi;
 constexpr size_t kCamOffEye          = 0x008; // float[3]
 constexpr size_t kCamOffLookAt       = 0x018; // float[3]
 constexpr size_t kCamOffUp           = 0x028; // float[3]
+constexpr size_t kCamOffShakenEye    = 0x128; // float[3]
+constexpr size_t kCamOffShakenLook   = 0x138; // float[3]
 constexpr size_t kCamOffShakeOffset  = 0x148; // float[3]
 constexpr size_t kCamOffFov          = 0x1B8; // float (vertical FOV)
 constexpr size_t kCamOffRoll         = 0x1C8; // float (radians)
@@ -44,17 +46,16 @@ using UpdateMatricesFn   = void(__fastcall*)(void* cam);
 
 const YsXModHostAPI* g_api = nullptr;
 const YsXUiServiceV1* g_ui = nullptr;
+const YsXCameraServiceV1* g_cam_svc = nullptr;
+uint64_t g_cam_cb_handle = 0;
 uint32_t g_hud_layer_id = 0;
 YsXUiSurface* g_surface = nullptr;
-
-MainCameraUpdateFn g_orig_camera_update = nullptr;
 
 // Atomic / shared flags read directly by assembly stubs & render thread
 alignas(4) volatile uint32_t g_time_override_flag = 0;
 alignas(4) volatile float    g_time_scale_val     = 0.0f;
 std::atomic<uint32_t> g_hide_hud_flag{0};
 std::atomic<unsigned> g_hidden_layers{0}, g_hidden_fx{0};
-void* g_world_camera = nullptr;
 
 std::atomic<bool> g_mod_enabled{false};
 std::atomic<bool> g_photo_active{false};
@@ -64,6 +65,7 @@ std::atomic<bool> g_hide_hud_pref{true};
 
 std::atomic<bool> g_cam_hook_ok{false};
 std::atomic<bool> g_time_hook_ok{false};
+std::atomic<bool> g_mana_sense_hook_ok{false};
 std::atomic<bool> g_hud_hook_ok{false};
 std::atomic<unsigned> g_keys{0};
 std::atomic<bool> g_pending_toggle{false};
@@ -417,23 +419,23 @@ void UpdateFreeCameraInput(float dt) {
     g_disp_move_multiplier.store(speed_mult, std::memory_order_relaxed);
 }
 
-void __fastcall Hook_MainCameraUpdate(void* cam, float dt) {
-    if (g_orig_camera_update) {
-        g_orig_camera_update(cam, dt);
-    }
-    // Auxiliary cameras keep their own view, projection and particle transforms.
-    if (!cam || (g_world_camera && cam!=g_world_camera)) return;
+// Returns 1 if Photo Mode handled MainCamera::Update (called orig_fn itself),
+// or 0 to let the arbiter run vanilla MainCamera::Update and gameplay modifiers.
+int RunPhotoCameraFrame(void* cam, float dt, MainCameraUpdateFn orig_fn) {
+    if (!cam) return 0;
 
     auto* cam_bytes = reinterpret_cast<uint8_t*>(cam);
 
     if (!g_mod_enabled.load(std::memory_order_relaxed)) {
         if (g_cam.restore_needed) {
+            if (orig_fn) orig_fn(cam, dt);
             std::memcpy(cam_bytes + kCamOffFov, &g_cam.orig_fov_raw, sizeof(float));
             std::memcpy(cam_bytes + kCamOffRoll, &g_cam.orig_roll_rad, sizeof(float));
             g_cam.restore_needed = false;
             g_cam.captured = false;
+            return 1;
         }
-        return;
+        return 0;
     }
 
     const float wall_dt = StepWallDt();
@@ -441,6 +443,7 @@ void __fastcall Hook_MainCameraUpdate(void* cam, float dt) {
 
     if (!g_photo_active.load(std::memory_order_relaxed)) {
         if (g_cam.restore_needed) {
+            if (orig_fn) orig_fn(cam, dt);
             std::memcpy(cam_bytes + kCamOffFov, &g_cam.orig_fov_raw, sizeof(float));
             std::memcpy(cam_bytes + kCamOffRoll, &g_cam.orig_roll_rad, sizeof(float));
             void** vtbl = *reinterpret_cast<void***>(cam);
@@ -450,26 +453,32 @@ void __fastcall Hook_MainCameraUpdate(void* cam, float dt) {
             cam_bytes[kCamOffDirtyFlag] = 0;
             g_cam.restore_needed = false;
             g_cam.captured = false;
+            return 1;
         }
-        return;
+        return 0;
     }
 
+    // Capture the exact rendered camera pose BEFORE orig_fn runs so Photo Mode never snaps into
+    // vanilla's wall-crushed eye inside the player (which triggers near-camera fade hiding the player).
     if (!g_cam.captured) {
         CaptureCamera(cam_bytes);
         SyncRuntimeFlags();
     }
 
+    if (orig_fn) orig_fn(cam, dt);
+
     // Build photo matrices without making the next world update start from the
     // photographer's position. The game reads eye/target immediately on return.
     struct NativePose {
         uint8_t* data;
-        float eye[3],target[3],up[3],shake[3],deltas[5],shift[3];
+        float eye[3],target[3],up[3],shaken_eye[3],shaken_look[3],shake[3],deltas[5],shift[3];
         void sync(bool restore) {
             auto field=[&](size_t offset,auto& value) {
                 if (restore) std::memcpy(data+offset,value,sizeof(value));
                 else std::memcpy(value,data+offset,sizeof(value));
             };
             field(kCamOffEye,eye); field(kCamOffLookAt,target); field(kCamOffUp,up);
+            field(kCamOffShakenEye,shaken_eye); field(kCamOffShakenLook,shaken_look);
             field(kCamOffShakeOffset,shake); field(kCamOffShakeDeltas,deltas);
             field(kCamOffProjShift,shift);
         }
@@ -495,6 +504,8 @@ void __fastcall Hook_MainCameraUpdate(void* cam, float dt) {
     std::memcpy(cam_bytes + kCamOffEye, eye, sizeof(eye));
     std::memcpy(cam_bytes + kCamOffLookAt, look, sizeof(look));
     std::memcpy(cam_bytes + kCamOffUp, up, sizeof(up));
+    std::memcpy(cam_bytes + kCamOffShakenEye, eye, sizeof(eye));
+    std::memcpy(cam_bytes + kCamOffShakenLook, look, sizeof(look));
     std::memcpy(cam_bytes + kCamOffShakeOffset, zeros5, sizeof(float) * 3);
     std::memcpy(cam_bytes + kCamOffShakeDeltas, zeros5, sizeof(float) * 5);
     std::memcpy(cam_bytes + kCamOffProjShift, zeros5, sizeof(float) * 3);
@@ -511,108 +522,62 @@ void __fastcall Hook_MainCameraUpdate(void* cam, float dt) {
     }
     native.sync(true);
     cam_bytes[kCamOffDirtyFlag] = 0;
+    return 1;
 }
 
-bool PatchRelJump(uintptr_t hook_addr, const uint8_t* expected, size_t len, uint8_t* stub,
-                  const std::vector<uint8_t>& code, const char* tag) {
-    if (len < 5) return false;
-    if (YsXCanClaimPatch(g_api) &&
-        !g_api->claim_code_patch(g_api->mod_id, hook_addr, len, tag)) {
-        return false;
-    }
-    if (std::memcmp(reinterpret_cast<const void*>(hook_addr), expected, len) != 0) return false;
-
-    const int64_t rel = static_cast<int64_t>(reinterpret_cast<uintptr_t>(stub)) -
-                        static_cast<int64_t>(hook_addr + 5);
-    if (rel < INT32_MIN || rel > INT32_MAX) return false;
-
-    std::memcpy(stub, code.data(), code.size());
-    ysx_patch::TightenExecPage(stub, 4096);
-
-    DWORD old_prot = 0;
-    if (!VirtualProtect(reinterpret_cast<void*>(hook_addr), len, PAGE_EXECUTE_READWRITE, &old_prot)) {
-        return false;
-    }
-
-    std::vector<uint8_t> patch(len, 0x90);
-    patch[0] = 0xE9;
-    const int32_t rel32 = static_cast<int32_t>(rel);
-    std::memcpy(patch.data() + 1, &rel32, 4);
-    std::memcpy(reinterpret_cast<void*>(hook_addr), patch.data(), len);
-
-    DWORD dummy = 0;
-    VirtualProtect(reinterpret_cast<void*>(hook_addr), len, old_prot, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<void*>(hook_addr), len);
-    return true;
+int OnCameraServiceExclusive(const YsXCameraCallbackContext* ctx, void* /*user_data*/) {
+    if (!ctx || !ctx->world_camera) return 0;
+    return RunPhotoCameraFrame(ctx->world_camera, ctx->dt, ctx->call_original_main_update);
 }
 
-// 1. MainCamera::Update (0x1402C6140)
-bool InstallCameraUpdateHook(const YsXModHostAPI* api) {
-    const char* kPat =
-        "48 8B C4 48 89 58 10 48 89 70 18 55 57 41 56 "
-        "48 8D A8 B8 FE FF FF 48 81 EC 30 02 00 00 0F 29 70";
-    size_t match_count = 0;
-    const uintptr_t hook_addr = api->scan_text("PhotoMode_MainCameraUpdate", kPat, &match_count);
-    if (!hook_addr || match_count != 1) {
-        if (api->log_warn) api->log_warn("PHOTOMODE", "AOB_CAM_FAIL", "MainCamera::Update pattern not unique.");
+bool AttachCameraService(const YsXModHostAPI* api) {
+    const auto* svc = ysx_util::GetService<YsXCameraServiceV1>(
+        api, YSX_CAMERA_SERVICE_NAME, YSX_CAMERA_SERVICE_VERSION);
+    if (!svc || svc->struct_size < offsetof(YsXCameraServiceV1, unregister_by_mod) + sizeof(svc->unregister_by_mod) ||
+        !svc->get_capabilities || !svc->register_callback ||
+        (svc->get_capabilities() & YSX_CAMERA_CAP_MAIN_HOOK) == 0) {
         return false;
     }
-
-    // The world update reads the eye and look target around this same call.
-    const auto site=api->scan_text("PhotoMode_WorldCamera",
-        "44 0F 10 05 ? ? ? ? 0F 28 CF 48 8D 0D ? ? ? ? E8 ? ? ? ? F3 0F 10 15 ? ? ? ? F3 0F 5C 15",
-        &match_count);
-    if (!site || match_count!=1) return false;
-    auto relative=[site](size_t end) {
-        int32_t offset;
-        std::memcpy(&offset,reinterpret_cast<const void*>(site+end-4),4);
-        return site+end+offset;
-    };
-    if (relative(23)!=hook_addr || relative(8)!=relative(18)+kCamOffEye ||
-        relative(31)!=relative(18)+kCamOffLookAt) return false;
-    g_world_camera=reinterpret_cast<void*>(relative(18));
-
-    uint8_t* page = static_cast<uint8_t*>(api->alloc_near_exec(hook_addr, 4096));
-    if (!page) return false;
-
-    std::vector<uint8_t> code;
-    code.reserve(128);
-    auto emit = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
-    auto emit_u64 = [&](uint64_t v) {
-        for (int i = 0; i < 8; ++i) code.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
-    };
-
-    // Entry stub at offset 0x00 -> jump directly to Hook_MainCameraUpdate
-    emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
-    emit_u64(reinterpret_cast<uintptr_t>(&Hook_MainCameraUpdate));
-
-    while (code.size() < 0x40) code.push_back(0xCC);
-
-    // Original trampoline at offset 0x40 -> orig 7 bytes + jmp [hook_addr + 7]
-    const size_t orig_off = code.size();
-    emit({0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10});
-    emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
-    emit_u64(hook_addr + 7);
-
-    g_orig_camera_update = reinterpret_cast<MainCameraUpdateFn>(page + orig_off);
-
-    const uint8_t expected[7] = {0x48, 0x8B, 0xC4, 0x48, 0x89, 0x58, 0x10};
-    if (!PatchRelJump(hook_addr, expected, sizeof(expected), page, code, "photo_mode.MainCameraUpdate")) {
-        g_orig_camera_update = nullptr;
-        return false;
-    }
-
+    YsXCameraCallbackDesc desc{};
+    desc.struct_size = sizeof(desc);
+    desc.mod_id = api->mod_id;
+    desc.stage = YSX_CAMERA_STAGE_EXCLUSIVE;
+    desc.priority = 1000;
+    desc.callback = &OnCameraServiceExclusive;
+    desc.user_data = nullptr;
+    const uint64_t h = svc->register_callback(&desc);
+    if (!h) return false;
+    g_cam_svc = svc;
+    g_cam_cb_handle = h;
     g_cam_hook_ok.store(true);
     if (api->log_info) {
-        char msg[160]{};
-        std::snprintf(msg, sizeof(msg), "Installed MainCamera::Update hook @ 0x%llX",
-                      static_cast<unsigned long long>(hook_addr));
-        api->log_info("PHOTOMODE", "OK_CAM", msg);
+        api->log_info("PHOTOMODE", "OK_CAM_SVC", "Attached to shared ysx.camera v1 exclusive stage.");
     }
     return true;
 }
 
-// 2. World::GetTimeScale (0x1402F7DC0)
+void EmitU64(std::vector<uint8_t>& code, uint64_t v) {
+    for (int i = 0; i < 8; ++i) code.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+}
+
+void EmitAbsJump(std::vector<uint8_t>& code, uintptr_t target) {
+    code.insert(code.end(), {0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
+    EmitU64(code, target);
+}
+
+// Emits `if (g_time_override_flag == 0) goto orig;` and returns the rel8 patch offset.
+size_t EmitTimeOverrideGuard(std::vector<uint8_t>& code) {
+    code.insert(code.end(), {0x48, 0xB8});
+    EmitU64(code, reinterpret_cast<uintptr_t>(&g_time_override_flag));
+    code.insert(code.end(), {0x83, 0x38, 0x00, 0x74, 0x00}); // cmp dword [rax],0; je rel8
+    return code.size() - 1;
+}
+
+void PatchRel8Here(std::vector<uint8_t>& code, size_t je_off) {
+    code[je_off] = static_cast<uint8_t>(code.size() - (je_off + 1));
+}
+
+// 1. World::GetTimeScale (0x1402F7DC0)
 bool InstallTimeScaleHook(const YsXModHostAPI* api) {
     const char* kPat =
         "48 8B 81 28 E1 01 00 F3 0F 10 81 68 41 02 00 48 8B 00 80 78 19 00 75";
@@ -627,30 +592,16 @@ bool InstallTimeScaleHook(const YsXModHostAPI* api) {
     if (!stub) return false;
 
     std::vector<uint8_t> code;
-    auto emit = [&](std::initializer_list<uint8_t> b) { code.insert(code.end(), b); };
-    auto emit_u64 = [&](uint64_t v) {
-        for (int i = 0; i < 8; ++i) code.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
-    };
-
-    emit({0x48, 0xB8}); emit_u64(reinterpret_cast<uintptr_t>(&g_time_override_flag));
-    emit({0x83, 0x38, 0x00});                 // cmp dword ptr [rax], 0
-    code.push_back(0x74);                     // je orig
-    const size_t je_off = code.size();
-    code.push_back(0x00);
-
-    emit({0x48, 0xB8}); emit_u64(reinterpret_cast<uintptr_t>(&g_time_scale_val));
-    emit({0xF3, 0x0F, 0x10, 0x00});           // movss xmm0, dword ptr [rax]
-    emit({0xC3});                             // ret
-
-    const size_t orig_pos = code.size();
-    code[je_off] = static_cast<uint8_t>(orig_pos - (je_off + 1));
-
-    emit({0x48, 0x8B, 0x81, 0x28, 0xE1, 0x01, 0x00}); // orig: mov rax, [rcx+0x1E128]
-    emit({0xFF, 0x25, 0x00, 0x00, 0x00, 0x00});
-    emit_u64(hook_addr + 7);
+    const size_t je_off = EmitTimeOverrideGuard(code);
+    code.insert(code.end(), {0x48, 0xB8}); EmitU64(code, reinterpret_cast<uintptr_t>(&g_time_scale_val));
+    code.insert(code.end(), {0xF3, 0x0F, 0x10, 0x00, 0xC3}); // movss xmm0, [rax]; ret
+    PatchRel8Here(code, je_off);
 
     const uint8_t expected[7] = {0x48, 0x8B, 0x81, 0x28, 0xE1, 0x01, 0x00};
-    if (!PatchRelJump(hook_addr, expected, sizeof(expected), stub, code, "photo_mode.GetTimeScale")) return false;
+    code.insert(code.end(), expected, expected + sizeof(expected));
+    EmitAbsJump(code, hook_addr + sizeof(expected));
+
+    if (!ysx_util::PatchRelJump(g_api, "photo_mode.GetTimeScale", hook_addr, expected, sizeof(expected), stub, code)) return false;
 
     g_time_hook_ok.store(true);
     if (api->log_info) {
@@ -660,6 +611,124 @@ bool InstallTimeScaleHook(const YsXModHostAPI* api) {
         api->log_info("PHOTOMODE", "OK_TIME", msg);
     }
     return true;
+}
+
+// 1b. Freeze/slow unscaled raw_dt consumers used by Mana Sense & active world VFX:
+//   - ManaSenseController::Update (0x1403431E0): duration timer & periodic pulse VFX spawner
+//   - Scene::Update (0x140364510): scene->raw_dt (+0xCB8) & unscaled_time (+0xCD8) read by ManaSenseRenderer/post-FX
+//   - World::Update -> EffectMgr::Update call site (0x1402FDEAD): active world effect fade/tween/age (MainMenu untouched)
+//   - EffectMgr inv-timescale callback (0x14030D8A0): 0x100000 unscaled VFX obey slow-mo (0.10x/0.25x/0.50x) as well as pause
+bool InstallRawDtPrologueHook(const YsXModHostAPI* api, const char* scan_name, const char* patch_name,
+                              const char* pattern, const uint8_t* expected, size_t stolen_len) {
+    size_t match_count = 0;
+    const uintptr_t hook_addr = api->scan_text(scan_name, pattern, &match_count);
+    if (!hook_addr || match_count != 1) return false;
+
+    uint8_t* stub = static_cast<uint8_t*>(api->alloc_near_exec(hook_addr, 4096));
+    if (!stub) return false;
+
+    std::vector<uint8_t> code;
+    const size_t je_off = EmitTimeOverrideGuard(code);
+    code.insert(code.end(), {0x48, 0xB8}); EmitU64(code, reinterpret_cast<uintptr_t>(&g_time_scale_val));
+    code.insert(code.end(), {0xF3, 0x0F, 0x59, 0x08}); // mulss xmm1, [rax]
+    PatchRel8Here(code, je_off);
+
+    code.insert(code.end(), expected, expected + stolen_len);
+    EmitAbsJump(code, hook_addr + stolen_len);
+
+    return ysx_util::PatchRelJump(g_api, patch_name, hook_addr, expected, stolen_len, stub, code);
+}
+
+bool InstallWorldEffectMgrTimeHook(const YsXModHostAPI* api) {
+    if (!YsXCanClaimPatch(api)) return false;
+    size_t count = 0;
+    const uintptr_t start = api->scan_text(
+        "PhotoMode_WorldEffectMgrUpdate",
+        "48 8D 8F E0 02 00 00 0F 28 CF E8 ? ? ? ? 4C 8B 07 4D 8B 40 78 41 0F",
+        &count);
+    if (!start || count != 1) return false;
+
+    const uintptr_t call_site = start + 10;
+    const uintptr_t target = ysx_util::ResolveRip(call_site + 5);
+
+    uint8_t* stub = static_cast<uint8_t*>(api->alloc_near_exec(call_site, 4096));
+    if (!stub) return false;
+
+    std::vector<uint8_t> code;
+    const size_t je_off = EmitTimeOverrideGuard(code);
+    code.insert(code.end(), {0x48, 0xB8}); EmitU64(code, reinterpret_cast<uintptr_t>(&g_time_scale_val));
+    code.insert(code.end(), {0xF3, 0x0F, 0x59, 0x08}); // mulss xmm1, [rax]
+    PatchRel8Here(code, je_off);
+    EmitAbsJump(code, target);
+
+    std::memcpy(stub, code.data(), code.size());
+    if (!ysx_patch::TightenExecPage(stub, 4096)) return false;
+
+    ysx_patch::PatchTransaction tx;
+    tx.Begin();
+    if (!api->claim_code_patch(api->mod_id, call_site, 5, "photo_mode.WorldEffectMgrUpdate") ||
+        !tx.StageDisp32("photo_mode.WorldEffectMgrUpdate", call_site + 1, call_site + 5,
+                        reinterpret_cast<uintptr_t>(stub))) {
+        return false;
+    }
+    return tx.ApplyAll();
+}
+
+bool InstallEffectInvTimeScaleHook(const YsXModHostAPI* api) {
+    size_t count = 0;
+    const uintptr_t hook_addr = api->scan_text(
+        "PhotoMode_EffectInvTimeScale",
+        "48 83 EC 28 E8 ? ? ? ? F3 0F 10 0D ? ? ? ? 0F 28 D0 0F 2F CA F3 0F 10 05 ? ? ? ? 77 04 F3 0F 5E C2 48 83 C4 28 C3",
+        &count);
+    if (!hook_addr || count != 1) return false;
+
+    uint8_t expected[9]{};
+    std::memcpy(expected, reinterpret_cast<const void*>(hook_addr), sizeof(expected));
+    if (expected[0] != 0x48 || expected[1] != 0x83 || expected[2] != 0xEC ||
+        expected[3] != 0x28 || expected[4] != 0xE8) {
+        return false;
+    }
+    const uintptr_t get_ts_target = ysx_util::ResolveRip(hook_addr + 9);
+
+    uint8_t* stub = static_cast<uint8_t*>(api->alloc_near_exec(hook_addr, 4096));
+    if (!stub) return false;
+
+    std::vector<uint8_t> code;
+    const size_t je_off = EmitTimeOverrideGuard(code);
+    code.insert(code.end(), {0xB8, 0x00, 0x00, 0x80, 0x3F, 0x66, 0x0F, 0x6E, 0xC0, 0xC3}); // mov eax,1.0f; movd xmm0,eax; ret
+    PatchRel8Here(code, je_off);
+
+    code.insert(code.end(), {0x48, 0x83, 0xEC, 0x28, 0x48, 0xB8}); EmitU64(code, get_ts_target);
+    code.insert(code.end(), {0xFF, 0xD0}); // call rax (World::GetTimeScale)
+    EmitAbsJump(code, hook_addr + 9);
+
+    return ysx_util::PatchRelJump(g_api, "photo_mode.EffectInvTimeScale", hook_addr, expected, sizeof(expected), stub, code);
+}
+
+bool InstallManaSenseTimeHooks(const YsXModHostAPI* api) {
+    constexpr uint8_t kManaExp[8] = {0x48, 0x8B, 0xC4, 0x53, 0x48, 0x83, 0xEC, 0x70};
+    const bool ok_ms = InstallRawDtPrologueHook(
+        api, "PhotoMode_ManaSenseUpdate", "photo_mode.ManaSenseUpdate",
+        "48 8B C4 53 48 83 EC 70 80 79 08 00 48 8B D9 0F 29 78 D8 0F 28 F9 0F 84",
+        kManaExp, sizeof(kManaExp));
+
+    constexpr uint8_t kSceneExp[7] = {0x4C, 0x8B, 0xDC, 0x49, 0x89, 0x5B, 0x10};
+    const bool ok_scene = InstallRawDtPrologueHook(
+        api, "PhotoMode_SceneRawDt", "photo_mode.SceneRawDt",
+        "4C 8B DC 49 89 5B 10 57 48 81 EC A0 00 00 00 45 0F 29 43 E8 45 0F 29 4B D8 45 0F 29 53 C8",
+        kSceneExp, sizeof(kSceneExp));
+
+    const bool ok_eff = InstallWorldEffectMgrTimeHook(api);
+    const bool ok_inv = InstallEffectInvTimeScaleHook(api);
+
+    g_mana_sense_hook_ok.store(ok_ms && ok_scene && ok_eff && ok_inv);
+    if (api->log_info) {
+        char msg[128]{};
+        std::snprintf(msg, sizeof(msg), "ManaSense/RawDt time hooks: ctrl=%d scene=%d eff=%d inv=%d",
+                      ok_ms ? 1 : 0, ok_scene ? 1 : 0, ok_eff ? 1 : 0, ok_inv ? 1 : 0);
+        api->log_info("PHOTOMODE", "OK_MANASENSE_TIME", msg);
+    }
+    return ok_ms && ok_scene && ok_eff && ok_inv;
 }
 
 // Keep UI preparation alive. Filter the final gameplay passes only.
@@ -695,7 +764,7 @@ bool InstallHudHideHook(const YsXModHostAPI* api) {
     g_draw_layer=reinterpret_cast<DrawLayerFn>(page+code.size());
     code.insert(code.end(),expected,expected+sizeof(expected));
     jump(addr+sizeof(expected));
-    if (!PatchRelJump(addr,expected,sizeof(expected),page,code,"photo_mode.DrawLayer")) return false;
+    if (!ysx_util::PatchRelJump(g_api, "photo_mode.DrawLayer", addr, expected, sizeof(expected), page, code)) return false;
     g_hud_hook_ok.store(true);
     if (api->log_info) api->log_info("PHOTOMODE","OK_HUD","Gameplay layer filter active, world camera only");
     return true;
@@ -776,17 +845,7 @@ void OnRenderPhotoHud(const YsXUiRenderContext* ctx, void* /*user_data*/) {
     const float ts    = g_disp_timescale.load(std::memory_order_relaxed);
     const int   hid   = g_disp_hud_hidden.load(std::memory_order_relaxed);
 
-    int ui_lang = 0; // 0=Zh, 1=En, 2=Ja
-    if (g_api && g_api->api_version >= 7u && g_api->get_active_game_language) {
-        char prov[64]{};
-        bool has_prov = (g_api->api_version >= 11u && g_api->get_active_language_provider &&
-                         g_api->get_active_language_provider(prov, sizeof(prov)) != 0);
-        const int32_t gl = g_api->get_active_game_language();
-        if (has_prov && _strnicmp(prov, "zh", 2) == 0) ui_lang = 0;
-        else if (gl == 5) ui_lang = 2;
-        else if (gl >= 0 && gl <= 6) ui_lang = 1;
-        else ui_lang = 0;
-    }
+    const int ui_lang = ysx_util::ResolveUiLang(g_api);
 
     wchar_t line1[192]{};
     wchar_t line2[160]{};
@@ -833,52 +892,38 @@ extern "C" __declspec(dllexport) int YsXMod_Init(const YsXModHostAPI* api) {
     g_photo_active.store(false, std::memory_order_relaxed);
     SyncRuntimeFlags();
 
-    auto report_st = [&](int st, const char* reason) {
-        if (api->api_version >= 5u &&
-            api->struct_size >= offsetof(YsXModHostAPI, report_status) + sizeof(api->report_status) &&
-            api->report_status) {
-            api->report_status(api->mod_id, st, reason);
-        }
-    };
-
-    const bool ok_cam = InstallCameraUpdateHook(api);
-    if (!ok_cam) {
-        report_st(YSX_MOD_STATUS_FAILED, "相机Hook失败");
+    if (!AttachCameraService(api)) {
+        ysx_util::ReportStatus(api, YSX_MOD_STATUS_FAILED, "缺少 ui_core 的 ysx.camera 服务");
         return 0;
     }
     const bool ok_time = InstallTimeScaleHook(api);
+    const bool ok_ms   = ok_time && InstallManaSenseTimeHooks(api);
     const bool ok_hud  = InstallHudHideHook(api);
     const bool ok_fx = ok_hud && InstallUiEffects(api);
     if (ok_fx && api->log_info) api->log_info("PHOTOMODE","UI_FX","2D HUD effect filter ready");
     if (!ok_fx && api->log_warn) api->log_warn("PHOTOMODE","UI_FX_SKIP","2D HUD effects unchanged");
 
     // Optional core_ui status overlay
-    if (api->api_version >= 9u &&
-        api->struct_size >= offsetof(YsXModHostAPI, get_service) + sizeof(api->get_service) &&
-        api->get_service) {
-        uint32_t ver = 0;
-        const void* svc = api->get_service(YSX_UI_SERVICE_NAME, YSX_UI_SERVICE_VERSION, &ver);
-        if (svc) {
-            g_ui = static_cast<const YsXUiServiceV1*>(svc);
-            YsXUiHudLayerDesc desc{};
-            desc.struct_size = sizeof(desc);
-            desc.mod_id = api->mod_id;
-            desc.z_order = 900;
-            desc.on_render = &OnRenderPhotoHud;
-            desc.user_data = nullptr;
-            g_hud_layer_id = g_ui->register_hud_layer(&desc);
-        }
+    if (const auto* svc = ysx_util::GetService<YsXUiServiceV1>(api, YSX_UI_SERVICE_NAME, YSX_UI_SERVICE_VERSION)) {
+        g_ui = svc;
+        YsXUiHudLayerDesc desc{};
+        desc.struct_size = sizeof(desc);
+        desc.mod_id = api->mod_id;
+        desc.z_order = 900;
+        desc.on_render = &OnRenderPhotoHud;
+        desc.user_data = nullptr;
+        g_hud_layer_id = g_ui->register_hud_layer(&desc);
     }
 
     const auto keys=photo_keys::bind(api,&OnHostPhotoHotkey);
     g_keys.store(keys);
     const auto available=keys & photo_keys::Both;
-    if(!available)report_st(YSX_MOD_STATUS_DEGRADED,"拍照热键不可用，请检查宿主接口和按键冲突");
+    if(!available)ysx_util::ReportStatus(api,YSX_MOD_STATUS_DEGRADED,"拍照热键不可用，请检查宿主接口和按键冲突");
     else if(available!=photo_keys::Both)
-        report_st(YSX_MOD_STATUS_DEGRADED,available==photo_keys::F6?"仅 F6 可用，Insert 注册失败":"仅 Insert 可用，F6 注册失败");
-    else if(!HasPhotoInput())report_st(YSX_MOD_STATUS_DEGRADED,"旧版管理器不支持拍照输入隔离");
-    else if(!ok_time || !ok_hud || !ok_fx)report_st(YSX_MOD_STATUS_DEGRADED,"部分辅助Hook(暂停/HUD)跳过");
-    else report_st(YSX_MOD_STATUS_OK,"按 F6 或 Insert 开关拍照模式");
+        ysx_util::ReportStatus(api,YSX_MOD_STATUS_DEGRADED,available==photo_keys::F6?"仅 F6 可用，Insert 注册失败":"仅 Insert 可用，F6 注册失败");
+    else if(!HasPhotoInput())ysx_util::ReportStatus(api,YSX_MOD_STATUS_DEGRADED,"旧版管理器不支持拍照输入隔离");
+    else if(!ok_time || !ok_ms || !ok_hud || !ok_fx)ysx_util::ReportStatus(api,YSX_MOD_STATUS_DEGRADED,"部分辅助Hook(暂停/HUD)跳过");
+    else ysx_util::ReportStatus(api,YSX_MOD_STATUS_OK,"按 F6 或 Insert 开关拍照模式");
     return 1;
 }
 
@@ -894,5 +939,23 @@ extern "C" __declspec(dllexport) void YsXMod_OnToggle(int enabled) {
         g_time_override_flag = 0;
         g_hide_hud_flag = 0;
         g_disp_hud_hidden.store(0, std::memory_order_relaxed);
+    }
+}
+
+extern "C" __declspec(dllexport) void YsXMod_Shutdown(void) {
+    YsXMod_OnToggle(0);
+    if (g_ui) {
+        if (g_hud_layer_id && g_ui->unregister_hud_layer) {
+            g_ui->unregister_hud_layer(g_hud_layer_id);
+            g_hud_layer_id = 0;
+        }
+        if (g_surface && g_ui->destroy_surface) {
+            g_ui->destroy_surface(g_surface);
+            g_surface = nullptr;
+        }
+    }
+    if (g_cam_svc && g_cam_svc->unregister_by_mod && g_api && g_api->mod_id) {
+        g_cam_svc->unregister_by_mod(g_api->mod_id);
+        g_cam_cb_handle = 0;
     }
 }

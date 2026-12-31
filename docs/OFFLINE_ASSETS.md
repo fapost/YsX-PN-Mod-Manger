@@ -5,7 +5,7 @@
 在仓库根目录执行下列命令。传入主包目录和已启用的独立译包目录，按原有词典规则合并。示例的两个字体参数指向本地 FCV 2 字体文件。
 
 ```powershell
-python scripts/audit_words.py mod_test_arena zh_cn font_chs.fnt font_mes_chs.fnt sdk/examples/l1/mod_test_arena
+python scripts/audit_words.py mod_test_arena en ui.fnt msg.fnt sdk/examples/l1/mod_test_arena
 ```
 
 可用 `--limits widths.json` 提供宽度预算。JSON 对象用 ui、message 或完整词条键指定正整数，词条优先。单位为字体文件中的字形前进量。工具按显式换行分行，默认将角色、道具、事件、地图和标题归入 UI，其余用消息字体。返回码 1 表示缺字或超预算。未给预算的行标为 unbounded，未解析变量和控制符列在 controls 中。实际字体选择、缩放、自动折行和裁切需在游戏内确认。
@@ -23,7 +23,7 @@ python scripts/convert_motion.py bank.mdl target.mdl cache --build BUILD_ID --al
 ## 统一 SDK CLI（`scripts/ysx.py`）
 
 ```powershell
-python scripts/ysx.py build <MOD_DIR> --ui-font font_chs.fnt --msg-font font_mes_chs.fnt
+python scripts/ysx.py build <MOD_DIR> --ui-font ui.fnt --msg-font msg.fnt
 python scripts/ysx.py check --game "<GAME_DIR>" [--profile profile.json] [--strict] [--publish]
 python scripts/ysx.py explain <KEY> --game "<GAME_DIR>"
 python scripts/ysx.py pack <MOD_DIR> --out dist/<mod_id>.zip
@@ -35,7 +35,7 @@ python scripts/ysx.py test --game "<GAME_DIR>" --with-cpp
 
 ## 样例与验证边界
 
-文中的竞技场、白猫和本地字体参数用于演示工具输入。外部样本按需准备，不随源码或运行包分发。旧界面与汉化检查见[历史验收](archive/pre-compat/JOINT_TEST.md)。不同体型动作仍需独立验证首尾姿势、脚底、武器握点与事件时刻。
+文中的竞技场、白猫和本地字体参数用于演示工具输入。外部样本按需准备，不随源码或运行包分发。旧界面检查见[历史验收](archive/pre-compat/JOINT_TEST.md)。不同体型动作仍需独立验证首尾姿势、脚底、武器握点与事件时刻。
 
 ## 动态文字与严格打包
 
@@ -45,7 +45,7 @@ python scripts/ysx.py test --game "<GAME_DIR>" --with-cpp
 
 数组中的空字符串表示已知不占宽度的控制符，null 表示尚无样本。数量不符、键名错误、样本含换行都会报错。同一组样本用于包内所有语言，分语言测量时请分别运行 audit_words.py。出现缺字或未解析项时，只有已知部分超过预算才会直接报溢出，其余显示未知。
 
-    python scripts/audit_words.py sample zh_cn ui.fnt msg.fnt sample --samples values.json --limits widths.json --strict
+    python scripts/audit_words.py sample en ui.fnt msg.fnt sample --samples values.json --limits widths.json --strict
     python scripts/ysx.py build sample --ui-font ui.fnt --msg-font msg.fnt --samples values.json --limits widths.json --strict-text
     python scripts/ysx.py pack sample --out sample.zip --ui-font ui.fnt --msg-font msg.fnt --samples values.json --limits widths.json --strict-text
 

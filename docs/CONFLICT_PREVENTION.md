@@ -18,7 +18,7 @@
 | 资源类型 | 负责模块 | 自动分配范围 | 持久化与稳定映射 |
 | --- | --- | --- | --- |
 | 自定义道具 ID | `core_ui` | `>= 0x90000001` | 运行时由 `core_ui` 管理 |
-| 自定义语言枚举 | `mod_manager` | `>= orig_max + 1`（如 `zh_cn` → `7`） | 由宿主语言表动态分配 |
+| 自定义语言枚举 | `mod_manager` | `>= orig_max + 1`（如外部语言包 → `7`） | 由宿主语言表动态分配 |
 | 自定义事件 ID (`event_id`) | `core_world` | `>= 10000`（避开原版并集与保留值） | `YsX PN Mod\config\registration.ini`（原事件编号可从旧注册表导入） |
 | 自定义地图 Area ID (`area_id`) | `core_world` | `>= 250`（避开原版并集与保留值） | `YsX PN Mod\config\registration.ini`（原地图编号可从旧注册表导入） |
 

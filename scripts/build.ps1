@@ -81,6 +81,18 @@ foreach ($pidName in $childPlugins) {
     $batLines += "if errorlevel 1 exit /b %errorlevel%"
 }
 
+$uiShaderSrc = Join-Path $plugRoot "core_ui\shaders"
+$uiShaderDst = Join-Path $plugRoot "core_ui\override\asset\dx11\shader"
+if (Test-Path -LiteralPath $uiShaderSrc -PathType Container) {
+    New-Item -ItemType Directory -Path $uiShaderDst -Force | Out-Null
+    $batLines += "echo [SHADER] Compiling core_ui MTSDF UI pixel shaders..."
+    Get-ChildItem -LiteralPath $uiShaderSrc -Filter "*.hlsl" -File | Sort-Object Name | ForEach-Object {
+        $outFxo = Join-Path $uiShaderDst ($_.BaseName + ".fxo")
+        $batLines += "fxc.exe /nologo /T ps_5_0 /E main /O3 /WX /Fo `"$outFxo`" `"$($_.FullName)`""
+        $batLines += "if errorlevel 1 exit /b %errorlevel%"
+    }
+}
+
 $batLines += "echo Build OK!"
 
 $tmpBat = Join-Path $buildDir "_repo_compile.bat"

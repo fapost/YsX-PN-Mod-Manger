@@ -12,10 +12,10 @@
 
 | 任务 | 先查这里 | 核对要点 |
 | --- | --- | --- |
-| 启动与服务 | src/winmm_proxy.cpp、src/mod_manager.cpp | 先查 bootstrap.log，再查 chs_mod.log。管理器位于 mods/mod_manager，七个服务位于 core_mod。 |
-| 道具与读档 | sdk/ysx_saved_item.h、plugins/save_core/manifest.inc | 持有和已读分键。取消不写入，切档重置展示，重复读档不重新发奖。纯替换包无状态时免提醒，地图与持久值保留依赖检查。 |
-| 相机与输入 | plugins/photo_mode、src/photo_input.h | F6 或 Insert 进入，Esc 可退出。F7 循环 1/5/10/20 倍，Shift 再乘 3，仅改变相机移动。检查退出后按键、HUD 和时间恢复。 |
-| 插件开发 | sdk/ysx_mod_plugin.h、sdk/ysx_optional_api.h | 使用 API v13。追加字段前保留旧布局，访问可选尾字段前检查尺寸和函数指针。 |
+| 启动与服务 | `src/winmm_proxy.cpp`、`src/mod_manager.cpp`、`src/mod_vfs.inc`、`src/mod_overlay.inc` | 先查 `bootstrap.log`，再查 `chs_mod.log`。管理器位于 `mods/mod_manager`，七个服务位于 `core_mod`。`aob_scanner.cpp` 已做进程级标准化特征码去重缓存。 |
+| 道具与读档 | `sdk/ysx_saved_item.h`、`plugins/save_core/manifest.inc`、`src/SaveShare.cs` | 持有和已读分键。取消不写入，切档重置展示，重复读档不重新发奖。纯替换包无状态时免提醒，地图与持久值保留依赖检查；`ysx.save` 另提供只读原版旗标/背包查询。 |
+| 相机与输入 | `plugins/core_ui/camera_service.inc`、`plugins/smart_camera`、`plugins/photo_mode`、`src/photo_input.h` | `ui_core` 独占 `MainCamera::Update` 与 `CFollowCameraActor::UpdateCore` 并托管 DXBC GPU 像素遮挡锥体；`photo_mode` 走 `ysx.camera` 独占阶段（F6/Insert 进入，Esc 退出，F7 切 1/5/10/20 倍移速），`smart_camera` 自动让权。 |
+| 插件开发 | `sdk/ysx_mod_plugin.h`、`sdk/ysx_optional_api.h`、`sdk/ysx_plugin_util.h` | 使用 API v13。追加字段前保留旧布局，访问可选尾字段前检查尺寸和函数指针；跨插件公共工具统一复用 `ysx_plugin_util.h`。零 DLL 数据包支持 `vfs_when_lang`/`vfs_mount`/`vfs_alias` 及 `parent=<mod_id>` 树形挂载与联动开关。 |
 | 构建与分发 | scripts/build.ps1、stage.ps1、package.ps1 | 使用独立输出目录。保留玩家配置、注册表和存档。发布前检查实际 ZIP 的目录和哈希。 |
 
 ### 无游戏资源的 SDK 验证
@@ -32,7 +32,7 @@ saved_item_state_test.exe
 
 ### 版本与资源边界
 
-源码包含管理器、七核心、五个可选插件的代码和通用语言接口。汉化插件源码、译文、字库和模型资源留在仓库外。package.ps1 只组装框架与插件文件。制作带资源的发行包时，在干净目录另行加入获准分发的资源。Standard 与 zh-CN 共用相同核心，只有 zh-CN 含独立语言包和相应开关。禁止从正在使用的游戏目录整树打包。
+源码包含管理器、七核心、九个可选插件的代码和通用语言接口。第三方语言插件源码、译文、字库和模型资源留在仓库外。`package.ps1` 只组装框架与插件文件。制作带资源的发行包时，在干净目录另行加入获准分发的资源。禁止从正在使用的游戏目录整树打包。
 
 ### 部署前离线验证
 
@@ -68,13 +68,17 @@ python .\scripts\verify.py --game-dir $stage --build-dir .\build --mode core
 3. **统一串行插件开关分发器与 4 状态同步调度 (`src/mod_manager.cpp`)**：
    - 所有 `OnToggle` 入口统一更新 `desired_enabled` 与 `desired_gen`，由单一串行分发器按依赖拓扑顺序（先反向关闭、后正向开启）派发并丢弃过期代次；新增 `g_dep_gen` 在上游插件于启用批次中上报 `FAILED` 时立刻中止剩余下游启用；后台重算通过 `g_reconcile_thread_active` 支持线程创建失败后的重试恢复。
    - `EnsureD3DResources` 每帧通过 `sc->GetDevice()` 核对当前 DX11 设备，设备重建时自动释放旧管线并重绑。
-4. **共享原子补丁与内存安全 (`sdk/ysx_patch_transaction.h`)**：
-   - 统一提供 `ysx_patch::IsReadable`（显式排除 `PAGE_GUARD | PAGE_NOACCESS` 并防溢出）、`ysx_patch::TightenExecPage`（跳板写完立刻收紧为 `PAGE_EXECUTE_READ` + `FlushInstructionCache`）与 `ysx_patch::PatchTransaction`（原子阶段提交与失败全回滚）。
-5. **通用动态语言注册表 (`src/lang_registry.cpp`)**：
-   - 宿主在 `early_init` 前只读探测原版语言表与 `MESS_SETTINGS`；插件在 `YsXMod_EarlyInit` 调用 `register_custom_language(&desc)` 领取动态枚举 ID；`RevokeCustomLanguagesForMod` 使用 tombstone（`revoked = true`）保持 `enum_id` 单调连续，白名单、Localizer 与下拉菜单均过滤已撤销条目；无有效自定义语言时 0 字节修改。
-6. **核心服务 `core_ui`（`"ysx.ui"` v1, `plugins/core_ui/plugin.cpp`）**：
-   - 接管原生道具栏第 6 个 `MOD` 页签（6 处 `.text` 补丁经 `g_item_tab_tx` 原子提交，若 `register_service` 失败自动回滚）；降级态拒绝注册新物品；`Svc_UpdateModItem` 强制校验非空 `mod_id` 归属权；空列表时清零 `mp + 0x320`。
-   - `OnSharedPresent` 串行绘制每帧。`hud_layers.inc` 在回调前释放注册表锁。注销会取消旧快照中的待执行项，跨线程注销等待正在执行的回调结束，自注销不等待自身。宿主退出时不保证调用插件 Shutdown。
+4. **共享原子补丁、AOB 去重缓存与跨插件工具 (`sdk/ysx_patch_transaction.h`, `sdk/ysx_plugin_util.h`, `src/aob_scanner.cpp`)**：
+   - `ysx_patch` 统一提供 `IsReadable`（排除 `PAGE_GUARD | PAGE_NOACCESS` 并防溢出）、`TightenExecPage`（写完跳板立刻收紧为 `PAGE_EXECUTE_READ` + `FlushInstructionCache`）与 `PatchTransaction`（原子提交与失败全回滚）。
+   - `ysx_plugin_util.h` 集中封装 `ReportStatus`、`GetService`、`ResolveUiLang`、`Utf8ToWide`/`WideToUtf8`、`ResolveRip`、`PatchRelJump`、`StageNearDetour`（自动 `claim_code_patch` + 可选 RIP 重定位）、`VerifyS1PeImage`、`FindMsvcRbTreeNode`、`IsAlignedUserPtr` 与 `IsPlausiblePtr`，消除各插件重复样板。
+   - `src/aob_scanner.cpp` 按标准化特征码字节对 `.text` 唯一命中结果做进程级缓存，预检与插件重复扫描同一特征码直接命中。
+5. **通用动态语言注册表与声明式 VFS (`src/lang_registry.cpp`, `src/mod_vfs.inc`)**：
+   - 宿主在 `early_init` 前只读探测原版语言表与 `MESS_SETTINGS`；插件在 `YsXMod_EarlyInit` 调用 `register_custom_language(&desc)` 领取动态枚举 ID；`RevokeCustomLanguagesForMod` 使用 tombstone（`revoked = true`）保持 `enum_id` 单调连续；无有效自定义语言时 0 字节修改。
+   - `mod.ini` 支持 `vfs_when_lang`（如 `ja` / `provider:<mod_id>`）、`vfs_mount`、`vfs_alias` 实现零 DLL 按语言自动隔离生效的数据包；支持 `parent=<mod_id>` 在 F8 与标题 MOD 页中展示树形缩进连线并自动联动父子开关（不影响 VFS 优先级）。
+6. **核心服务 `core_ui`（`"ysx.ui"` v1 / `"ysx.camera"` v1, `plugins/core_ui/`）**：
+   - 接管原生道具栏第 6 个 `MOD` 页签（原子提交/回滚）与标题界面 / 游戏内主菜单（L3 / 鼠标中键）原生 5 页签 `MOD` 页（`title_mods.inc`，含标题 Logo `EffectMgr` 特效淡出/恢复与子 MOD 树形缩进前缀）；通过 `ui_queries.inc` 与 `title_mods.inc` 提供海图/屏幕淡入淡出/游戏文本只读查询以及原生公告（`show_announce`）、ListMenu 钩子（`register_list_menu_hook`）、原生商店启动（`open_shop_menu` / `is_main_menu_open`）；提供 6 份 MTSDF UI 着色器与 `icon_uv_fix.h` 2×/HD 图标图集 UV 修正。
+   - `camera_service.inc` + `dxbc_occlusion.h` 统一托管 `MainCamera::Update`、`CFollowCameraActor::UpdateCore`、`Scene::RayCast` 及 DXBC GPU 像素级遮挡锥体（cb13），`photo_mode` 走独占阶段、`smart_camera` 走跟随阶段且无旧版 CPU 模型淡出死代码。
+   - `OnSharedPresent` 串行绘制每帧，`hud_layers.inc` 在回调前释放注册表锁；注销取消待执行项，跨线程注销等待执行结束，自注销不自锁。
 7. **核心服务 `core_world`（`"ysx.world"` v2, `plugins/core_world/plugin.cpp`）**：
    - 支持 `world_patch.ini` 声明式接入与 C ABI 动态注册，动态合并 `t_event.tbl`、`t_map_info.tbl`、可重定位 `#scp`（`.scpp`）与 `.scene` JSON。
    - **一致性与事务保障**：通过 `g_registry_rev` / `g_built_rev` 消除并发重建丢更新；每次合并输出到独立 `YsX PN Mod\cache\core_world\<session>\gen_<N>\` 目录，全部成功才原子切换 `g_merged_vfs_map`，失败自动 `CACHE_ROLLBACK` 保留上一代完整缓存；显式 `event_id` / `area_id` 冲突直接拒绝并告警；按 `enumerate_effective_mods` 过滤活跃所有者并随游戏语言自动切换基底（原版语言跳过 `provides_lang` 语言包）。
@@ -92,9 +96,9 @@ python .\scripts\verify.py --game-dir $stage --build-dir .\build --mode core
   - `logs/bootstrap.log` & `logs/chs_mod.log`：代理引导日志与宿主/插件运行日志
 
 ### 仓库源码布局
-- `sdk/`：`ysx_core_abi.h`、`ysx_mod_plugin.h`（API v13）、`ysx_ui_service.h`、`ysx_world_service.h`、`ysx_patch_transaction.h`、`ysx_overlay_quad.h`、`python/ysx_content_sdk/`（`tbl.py`、`scp.py`、`scene.py`、`mod_builder.py`）
-- `src/`：`winmm_proxy.cpp`、`winmm.def`、`aob_scanner.cpp`、`chs_mod_core.h`、`lang_registry.cpp`、`vfs_hooks.cpp`、`mod_manager.cpp`
-- `plugins/` 包含管理器清单、七个核心服务和五个可选插件，源码名与安装 ID 的映射见[文档导航](README.md)。
+- `sdk/`：`ysx_core_abi.h`、`ysx_mod_plugin.h`（API v13）、`ysx_ui_service.h`、`ysx_camera_service.h`、`ysx_camera_arbiter.h`、`ysx_world_service.h`、`ysx_patch_transaction.h`、`ysx_plugin_util.h`、`ysx_overlay_quad.h`、`python/ysx_content_sdk/`（`tbl.py`、`scp.py`、`scene.py`、`mod_builder.py`）
+- `src/`：`winmm_proxy.cpp`、`winmm.def`、`aob_scanner.cpp`、`chs_mod_core.h`、`lang_registry.cpp`、`vfs_hooks.cpp`、`mod_manager.cpp`、`mod_vfs.inc`、`mod_overlay.inc`、`title_mods.h`、`photo_input.h`、`SaveShare.cs`
+- `plugins/` 包含管理器清单、七个核心服务和九个可选插件（`smart_camera`、`fish_tracker`、`free_materials`、`mana_seed_shop`、`photo_mode`、`exp_hud`、`dana_karja`、`god_mode`、`one_hit_999999`），源码名与安装 ID 的映射见[文档导航](README.md)。
 - `scripts/` 包含 build、stage、install、package、verify 和 ysx 等工具。
 
 ## 4. 核心 Hook、IAT 与结构体数据速查

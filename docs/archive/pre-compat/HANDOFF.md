@@ -63,7 +63,7 @@ winmm.dll (Thin Proxy, Core ABI v1, 仅导入 kernel32.dll)
 ### B. API v11 演进规划（中低优先，可在下个小版本推进）
 - [ ] **调用者身份绑定**：在 `LoadPluginUnlocked` 中为每个插件绑定带 `owner` 上下文的 API 包装层，宿主忽略插件自报的 `mod_id`。
 - [ ] **通用服务清理广播**：在服务注册接口中增加可选 `on_mod_cleanup(const char* mod_id)`，解除 `mod_manager.cpp` 对具体服务头文件的编译期依赖。
-- [ ] **原版语言上限与当前语言提供者查询**：由宿主暴露 `vanilla_lang_count` 与 `get_active_language_owner`，替换 `core_world` 中的 `active_lang <= 6` 硬编码并支持多自定义语言包（如简中/繁中/韩文）同时安装。
+- [ ] **原版语言上限与当前语言提供者查询**：由宿主暴露 `vanilla_lang_count` 与 `get_active_language_owner`，替换 `core_world` 中的 `active_lang <= 6` 硬编码并支持多自定义语言包同时安装。
 - [ ] **原版表已有 ID 扫描**：在 `core_world` 合并 `t_event.tbl` / `t_map_info.tbl` 前扫描原版表已有 ID，阻止 MOD 与原版 ID 冲突；并定期清理不再使用的旧 `gen_<N>` 目录。
 - [ ] **Hook 区间登记与 VFS 回退链**：在 SDK 中引入可选 Hook 地址区间登记与重叠告警，并支持 VFS 候选文件缺失时顺延尝试下一个解析器。
 

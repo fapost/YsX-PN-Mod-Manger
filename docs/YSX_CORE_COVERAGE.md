@@ -8,10 +8,10 @@
 
 ## 证据与版本
 
-- 【实测】本机文件、表头、配置、哈希。游戏根目录为 E:\SteamLibrary\steamapps\common\Ys X Proud Nordics，下称 G。M 为 G 下的 YsX PN Mod。未读取玩家存档正文。目录清点只覆盖此次列出的发行资源与 MOD，无法枚举引擎内部状态。
-- 【源码】E:\GitHub\YsX-PN-Mod-Manger，main 7f5d4a0 加本地未提交工作树。下文路径相对于此目录。以当前实现和注册版本为准。依据 PROGRESS.md、docs/README.md、SDK_ROADMAP.md、CONTENT_SERVICES.md、NANO_REFACTOR.md、COMPAT_OFFLINE.md、HOOK_INVENTORY.md、JOINT_TEST.md（后六项位于 docs）。已按全局 AGENTS.md 及 nano-coding 完整规范审阅调用方与共享边界。
-- 【历史】M/config/load_plan.json（12-23 23:59）有 16 包、29 个 ids、48 个 owners、2 个 catalogue 和 2 个媒体项。M/mods.cfg（12-25 00:43）有 16 项、15 开。M/logs/chs_mod.log（12-25 00:45）可见七个主服务、中文早期初始化、禁用 Dana、两代 PLAN_COMMIT（content 23、world 10）。各计数口径、时间不同，不能相加，也不能倒推当前激活条目。
-- 【实测】work/nano_build 对应的 13 个 plugin.dll 和 winmm.dll 与安装目录同名对应文件的 SHA-256 全部不同。中文和两个测试包未计入这 13 个。差异本身不能证明行为变化。S1 的 ysx_pn.exe 为 14,418,904 字节，SHA-256 为 4022a33c289c19b3eac79356db6718ed0a962e4781f80d6b549dad384a7d285b。仅此一个样本。
+- 【实测】本机文件、表头、配置、哈希。以本机游戏根目录为 G，M 为 G 下的 YsX PN Mod。未读取玩家存档正文。目录清点只覆盖此次列出的发行资源与 MOD，无法枚举引擎内部状态。
+- 【源码】本仓库，main 7f5d4a0 加本地未提交工作树。下文路径相对于此目录。以当前实现和注册版本为准。依据 PROGRESS.md、docs/README.md、SDK_ROADMAP.md、CONTENT_SERVICES.md、NANO_REFACTOR.md、COMPAT_OFFLINE.md、HOOK_INVENTORY.md、JOINT_TEST.md（后六项位于 docs）。已按规范审阅调用方与共享边界。
+- 【历史】M/config/load_plan.json（12-23 23:59）有 16 包、29 个 ids、48 个 owners、2 个 catalogue 和 2 个媒体项。M/mods.cfg（12-25 00:43）有 16 项、15 开。M/logs/chs_mod.log（12-25 00:45）可见七个主服务、外部语言包早期初始化、禁用 Dana、两代 PLAN_COMMIT（content 23、world 10）。各计数口径、时间不同，不能相加，也不能倒推当前激活条目。
+- 【实测】work/nano_build 对应的 13 个 plugin.dll 和 winmm.dll 与安装目录同名对应文件的 SHA-256 全部不同。外部语言包与两个测试包未计入这 13 个。差异本身不能证明行为变化。S1 的 ysx_pn.exe 为 14,418,904 字节，SHA-256 为 4022a33c289c19b3eac79356db6718ed0a962e4781f80d6b549dad384a7d285b。仅此一个样本。
 - 【判断】下文的归属、优先级与按表名归类均为建议。未见接口指本次检查的公开头、注册点和消费者没有支持该语义的稳定入口。未覆盖的内部函数、闭源 DLL 和实时资源命中均待核。
 
 ## 发行数据实测
@@ -37,7 +37,7 @@
 |归属与依赖|已统一的接口与职责|尚未统一或应保留的边界|缺口|
 |---|---|---|---|
 |宿主 winmm → mod_manager|发现和依赖、有效包快照、VFS/解析器、语言底层、服务注册、热键、Present、代码区间占用、F8、存档依赖确认、可选 query_compat|文件胜出不等于字段合并。区间声明不提供行为排序。拍照专用输入缺通用仲裁需求|G01、G04、G08|
-|lang_core → 宿主语言与 VFS|lang.register_pack / lookup / publish，后者比对预期基底。word.catalogue 提供 MOD 词条|字库、中文规则、版面和原版对白对应关系；语言包自行维护排版|G01、G09|
+|lang_core → 宿主语言与 VFS|lang.register_pack / lookup / publish，后者比对预期基底。word.catalogue 提供 MOD 词条|字库、本地化排版规则与原版对白对应关系由各外部语言包自行维护|G01、G09|
 |content_core → Lang、Save、System，与 World 协作|content.lookup，character/model/action/item/flag/system/bgm/sfx/icon 声明；media.resolve / item_icon，motion.lookup，music 播放、暂停、音量、停止、按 owner 释放、状态|解析到文件或 ID 后，原生播放、发放、装备、施招仍需各自执行路径。content.stage 供内部发布使用|G02、G03、G05、G06、G07|
 |world_core → VFS、Content 暂存结果|world 注册 event/map/SCP/scene、重建、按 MOD 注销。registration 提供代次、就绪、归属、隔离和条目查询。flag/var 转交 Save 的 flag. 与 var. 键|统一发布和失败回滚已有机制。场景加载完成、实时 Actor、任务状态、掉落执行均未见通用订阅|G01、G02、G10|
 |character_core → VFS，内容关联时查 registration|character.owner，character.ini 的槽、组、必需项、别名、独立模型与 model_key 路由|资源所有权以外的骨骼附着、换装适配、表情及动作播放缺公共契约|G07|
@@ -49,7 +49,7 @@ Python 工具在 sdk/python/ysx_content_sdk，入口 scripts/ysx.py。build/chec
 
 ## 90 表的能力分界
 
-[逐表目录](YSX_TABLE_INDEX.md)含五语言核对、子表规模和中文覆盖。专用逻辑涉及 **5 个表名**，其余 85 个未识别到内置记录合并器。五目录的 t_item、t_status、t_name 共 15 份提取文件与已装 content_core/base 字节一致。此比对不涵盖整个归档正文。
+[逐表目录](YSX_TABLE_INDEX.md)含五语言核对与子表规模。专用逻辑涉及 **5 个表名**，其余 85 个未识别到内置记录合并器。五目录的 t_item、t_status、t_name 共 15 份提取文件与已装 content_core/base 字节一致。此比对不涵盖整个归档正文。
 
 |组|数据与已证实边界|建议去向|
 |---|---|---|
@@ -67,11 +67,11 @@ Python 工具在 sdk/python/ysx_content_sdk，入口 scripts/ysx.py。build/chec
 
 ## 实际接入【安装配置 + 源码，非实机验收】
 
-除常驻管理器和七个 Core 外，下列八个包均按本地清单核对。中文和两测试包未见当前 plugins 下同名生产实现，不能假定参考代码等于安装 DLL。
+除常驻管理器和七个 Core 外，下列包均按本地清单核对。外部语言包与两测试包未见当前 plugins 下同名生产实现，不能假定参考代码等于安装 DLL。
 
 |包与配置|已有接入与数据|独立路径或盲区|
 |---|---|---|
-|zh_cn 开|依赖 Lang/VFS，早期加载，index_override=0。override 916 文件，623 DDS、169 DAT、90 TBL、32 MAYA_SCENE、JSON 与 LAY 各 1|message_zh.yaml、字体、ui_rules.tsv、zh_tokens.bin 由包维护。语言索引与宿主普通覆盖须分辨|
+|外部语言包（可选）|依赖 Lang/VFS，早期加载，`index_override=0`|语言消息 YAML、字库与版面规则由外部语言包自行维护。语言索引与宿主普通覆盖须分辨|
 |dana_karja 关|Character/VFS，4 MDL、5 DDS，4 槽、8 别名，禁热切|AttachChildModel、SyncOneAttachment 特例。未验证启用状态|
 |exp_hud 开|UI/HUD 与宿主覆盖层|SetExpBarRatio 采样在插件，未证明是完整经验值|
 |photo_mode 开|UI、热键、宿主专用输入|MainCameraUpdate、WorldCamera、GetTimeScale、DrawLayer 和渲染阶段适配由插件持有|

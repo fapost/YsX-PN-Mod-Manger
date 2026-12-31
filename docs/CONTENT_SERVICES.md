@@ -43,7 +43,7 @@ world_patch.ini 用事件和地图节名登记，省略 event_id 和 area_id。�
 
 使用 build_scpp_patch 生成可重定位脚本。push_int("@id:item.bell")、push_int("@id:whitecat_ys9/character.whitecat") 自动生成类型 4 引用。push_str("@action:whitecat_ys9/action.wait") 链接动作，push_str("@dialogue:win.reward") 链接对话。对话由 core_world 在各自脚本字符串池分配地址。每个 scp_append 节用 dialogue=dialogue.ini 指向本包词表。语言选择由 lang_core 的 ysx.word 执行，换行写成反斜杠加 n。
 
-core_lang 注册语言包并提供底表查询。私有汉化包负责字体和特定提示。打包时可向 scripts/package.ps1 传入 -ContentBase 指向本机 core_content/base。这里存放从对应版本提取的五套 t_name、t_status、t_item 表，源码仓库不包含这些游戏数据。
+core_lang 注册语言包并提供底表查询。外部语言包各自负责字体和特定提示。打包时可向 scripts/package.ps1 传入 -ContentBase 指向本机 core_content/base。这里存放从对应版本提取的五套 t_name、t_status、t_item 表，源码仓库不包含这些游戏数据。
 
 ## 独立存档
 
@@ -79,7 +79,7 @@ message=multilanguage/message_ko.yaml
 
 把实际 YAML 放在包的 multilanguage 文件夹中。对应资源放在 override 下，确保字体包含目标字符。语言名使用未被占用的 ASCII 标识符。俄语、繁体中文可分别用 Russian 和 TraditionalChinese。建议提供 MESS_SETTINGS_OPTION_text_language_Korean 与 MESS_SETTINGS_DESCRIPTION_text_language_Korean，缺少的自定义语言菜单键会在多包缓存中用标识符补齐。语言包可在自己的 YAML 中为其他语言选项提供本地化名称。
 
-重启时扫描已启用且 index_override=0 的语言包，保留简中优先顺序，随后按 MOD 目录名排序。宿主最多接受 16 个自定义语言。枚举值可能随安装列表变化，翻译文件使用 locales/ko_kr.ini、locales/ru_ru.ini、locales/zh_tw.ini 等稳定提供者名称。游戏文本语言与 F8 管理器自身界面是两个系统。
+重启时扫描已启用且 index_override=0 的语言包，按既定优先级与 MOD 目录名排序。宿主最多接受 16 个自定义语言。枚举值可能随安装列表变化，翻译文件使用 locales/ko_kr.ini、locales/ru_ru.ini 等稳定提供者名称。游戏文本语言与 F8 管理器自身界面是两个系统。
 
 ## P2.1 可选爬墙规则
 
@@ -142,7 +142,7 @@ bgm.bell=media/bell.wav
 
 ## L1.1 对白目录
 
-主包保留 dialogue.ini 原文，使用 [default]。脚本的 scp_append 继续声明 dialogue=dialogue.ini，支持 @text:键 和 @dialogue:键。words.ini 中 default=zh_cn 指定默认词典，language.1=en 等条目仅映射当前构建原生语言。定制语言使用当前语言包目录 ID。locales/zh_cn.ini 和 locales/en.ini 为无节名的 UTF-8 键值文件，换行用反斜杠加 n。键名使用小写字母、数字、点、下划线和连字符。
+主包保留 dialogue.ini 原文，使用 [default]。脚本的 scp_append 继续声明 dialogue=dialogue.ini，支持 @text:键 和 @dialogue:键。words.ini 中 default=en 指定默认词典，language.1=en 等条目仅映射当前构建原生语言。定制语言使用当前语言包目录 ID。locales/<lang_id>.ini 与 locales/en.ini 为无节名的 UTF-8 键值文件，换行用反斜杠加 n。键名使用小写字母、数字、点、下划线和连字符。
 
 同目录的独立翻译包放 translation.ini，含 target=mod_test_arena 和 locale=en，词条放在自己的 locales/en.ini。启用后按单条执行指定译包、主包当前语言、默认语言、随包原文的回退。相同值可合并，冲突时在主包 words.ini 中用 prefer.en=译包目录名 明确唯一外部提供者。对照示例 sdk/examples/l1。游戏的语言列表不增加独立翻译条目。声明或文件变更后重启。集成测试 publication_test.exe 参数现在依次为隔离目录、content_core、world_core、lang_core 的 DLL 路径。
 

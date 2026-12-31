@@ -6,6 +6,7 @@ build/
 *.obj
 *.pdb
 *.exe
+*.fxo
 
 # Game assets & localization mods
 chs_mod/
